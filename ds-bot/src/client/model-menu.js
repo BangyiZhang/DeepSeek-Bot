@@ -1,16 +1,19 @@
-import { useFocusScope } from './focus-scope.js'
 import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { currentPart } from './text.js'
 import { CheckIcon, SlidersIcon } from './icons.js'
 import { BotMark } from './mark.js'
 import { KeyIcon, MaskedInput } from './secret-card.js'
-import { SPRING_POP, SPRING_SHAPE, SPRING_TAP, spring, stepMenuFocus, useLinger, useViewport, viewBottom } from './motion.js'
+import { SPRING_POP, SPRING_SHAPE, SPRING_TAP, spring, stepMenuFocus, useLinger } from './motion.js'
 import { hostText, t } from './i18n.js'
 import { isLocalRoute, modelsFor, routeOf } from './agent-routes.js'
-import { registerPopupOwner } from './popup-ownership.js'
+import { lruGet, lruSet } from './memo.js'
+import { Slider } from './ui/slider.js'
+import { Collapse, useAnchoredMenu, useInlineMenu } from './ui/popover.js'
 
-const MENU_EXIT_MS = 120
+export { Collapse, useAnchoredMenu, useInlineMenu }
+
+const MAX_EFFORT_CACHE = 200
 
 // -------------------------------------------------------------------------
 // A Bot's model: the picker in its details panel and settings, and the message its
@@ -48,29 +51,46 @@ export function modelOf(bot, roster) {
 
 // The thinking levels of one model, `{efforts, defaultEffort?}` or undefined when it
 // has none. The catalog carries them for models Bots use; any other ref asks the host.
-const effortCache = new Map()
-function useEfforts(served, ref, actions) {
+export const effortCache = new Map()
+function useEfforts(served, ref, actions, version = 0) {
   const [fetched, setFetched] = useState(undefined)
   useEffect(() => {
     setFetched(undefined)
     if (ref === undefined || served?.reasoning !== undefined || actions?.efforts === undefined) return undefined
     let live = true
-    if (effortCache.has(ref)) setFetched(effortCache.get(ref))
+    if (effortCache.has(ref)) setFetched(lruGet(effortCache, ref))
     else void Promise.resolve(actions.efforts(ref)).then((value) => {
       const reasoning = value?.efforts ? value : null
-      effortCache.set(ref, reasoning)
+      lruSet(effortCache, ref, reasoning, MAX_EFFORT_CACHE)
       if (live) setFetched(reasoning)
     }).catch(() => {})
     return () => { live = false }
-  }, [ref, served?.reasoning !== undefined, actions])
+  }, [ref, served?.reasoning !== undefined, actions, version])
   return served?.reasoning ?? fetched
+}
+
+const EFFORT_RANK = new Map(['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((id, rank) => [id, rank]))
+
+function orderedEfforts(efforts) {
+  if (efforts.length < 2) return efforts
+  const rankOf = effort => EFFORT_RANK.get(String(effort?.id ?? '').trim().toLowerCase())
+  if (!efforts.some(effort => rankOf(effort) !== undefined)) return efforts
+  return efforts
+    .map((effort, index) => ({ effort, index, rank: rankOf(effort) }))
+    .sort((a, b) => {
+      if (a.rank !== undefined && b.rank !== undefined) return a.rank - b.rank || a.index - b.index
+      if (a.rank !== undefined) return -1
+      if (b.rank !== undefined) return 1
+      return a.index - b.index
+    })
+    .map(entry => entry.effort)
 }
 
 // The stops along the thinking-level slider: when the model names its default level,
 // the stops are the levels themselves and the reset action clears back to Default;
 // otherwise Default sits at the first stop.
 export function effortStops(reasoning) {
-  const efforts = reasoning?.efforts ?? []
+  const efforts = orderedEfforts(reasoning?.efforts ?? [])
   if (efforts.length === 0) return []
   const hasDefault = efforts.some(effort => effort.id === reasoning.defaultEffort)
   return hasDefault
@@ -78,21 +98,15 @@ export function effortStops(reasoning) {
     : [{ effort: undefined, label: t('Default') }, ...efforts.map(effort => ({ effort: effort.id, label: effort.name }))]
 }
 
-const ResetIcon = () => h('svg', { width: 12, height: 12, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
-  h('path', { d: 'M2.8 6.5A5.5 5.5 0 1 1 4 11.8' }),
-  h('path', { d: 'M2.5 3.2v3.4h3.4' }))
-
 export function EffortBar({ reasoning, current, onPick }) {
   const stops = effortStops(reasoning)
-  const track = useRef(null)
-  const drag = useRef(null)
   const [picked, setPicked] = useState(current)
-  const [dragRatio, setDragRatio] = useState(null)
   // One write at a time. A pick that lands while a write is out replaces the single
   // pending target and follows it, so an older save cannot land last and pull the knob
   // off the level the user chose. The knob keeps that level until the queue finishes,
   // and a failed save falls back to the roster.
   const queue = useRef({ busy: false, hasPending: false, pending: undefined })
+  const dragging = useRef(false)
   const chosen = useRef(undefined)
   const latest = useRef(current)
   const pick = useRef(onPick)
@@ -100,7 +114,7 @@ export function EffortBar({ reasoning, current, onPick }) {
   pick.current = onPick
   const same = (a, b) => (a ?? null) === (b ?? null)
   useEffect(() => {
-    if (drag.current || queue.current.busy || queue.current.hasPending) return
+    if (dragging.current || queue.current.busy || queue.current.hasPending) return
     if (chosen.current !== undefined && !same(current, chosen.current)) return
     chosen.current = undefined
     setPicked(current)
@@ -110,8 +124,6 @@ export function EffortBar({ reasoning, current, onPick }) {
   const activeEffort = picked ?? (hasDefault ? reasoning.defaultEffort : undefined)
   const activeIndex = Math.max(0, stops.findIndex(stop => (stop.effort ?? null) === (activeEffort ?? null)))
   const active = stops[activeIndex]
-  const stopRatio = stops.length <= 1 ? 1 : activeIndex / (stops.length - 1)
-  const ratio = dragRatio ?? stopRatio
   const drain = async () => {
     const state = queue.current
     if (state.busy) return
@@ -132,7 +144,6 @@ export function EffortBar({ reasoning, current, onPick }) {
           try { ok = await saving }
           catch { ok = false }
           if (ok === false) {
-            // A newer pick is already waiting, so this level is not the one that lands.
             if (state.hasPending && !same(state.pending, effort)) continue
             failed = true
             break
@@ -147,7 +158,7 @@ export function EffortBar({ reasoning, current, onPick }) {
     if (failed) {
       state.hasPending = false
       chosen.current = undefined
-      if (!drag.current) setPicked(latest.current)
+      if (!dragging.current) setPicked(latest.current)
       return
     }
     if (didWrite) chosen.current = written
@@ -163,86 +174,22 @@ export function EffortBar({ reasoning, current, onPick }) {
     state.hasPending = true
     if (!state.busy) void drain()
   }
-  const ratioAt = (clientX) => {
-    const rect = track.current?.getBoundingClientRect()
-    if (!rect || stops.length <= 1) return 1
-    const span = Math.max(1, rect.width - 22)
-    return Math.max(0, Math.min(1, (clientX - rect.left - 11) / span))
-  }
-  const nearestStop = r => stops[Math.round(r * (stops.length - 1))] ?? stops[0]
-  const onPointerDown = (event) => {
-    if (event.button !== 0) return
-    event.preventDefault()
-    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch {}
-    const r = ratioAt(event.clientX)
-    const next = nearestStop(r)
-    drag.current = { id: event.pointerId, startX: event.clientX, moved: false, effort: next?.effort }
-    if (next) setPicked(next.effort)
-  }
-  const onPointerMove = (event) => {
-    const state = drag.current
-    if (!state || state.id !== event.pointerId) return
-    if (!state.moved && Math.abs(event.clientX - state.startX) > 2) state.moved = true
-    const r = ratioAt(event.clientX)
-    const next = nearestStop(r)
-    if (state.moved) setDragRatio(r)
-    if (next) {
-      state.effort = next.effort
-      setPicked(next.effort)
-    }
-  }
-  const finishDrag = (event) => {
-    const state = drag.current
-    if (!state || (event && state.id !== event.pointerId)) return
-    drag.current = null
-    setDragRatio(null)
-    commit(state.effort)
-  }
-  const onKeyDown = (event) => {
-    if (!['ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
-    event.preventDefault()
-    event.stopPropagation()
-    const nextIndex = event.key === 'Home' ? 0
-      : event.key === 'End' ? stops.length - 1
-        : (event.key === 'ArrowLeft' || event.key === 'ArrowDown') ? Math.max(0, activeIndex - 1)
-          : Math.min(stops.length - 1, activeIndex + 1)
-    const next = stops[nextIndex]
-    if (next) commit(next.effort)
-  }
-  return h('div', { className: 'bt-effort-bar', role: 'group', 'aria-label': t('Thinking level') },
-    h('div', { className: 'bt-effort-head' },
-      h('span', { className: 'bt-effort-label' }, t('Thinking level')),
-      h('span', { className: 'bt-effort-meta' },
-        picked === undefined && hasDefault ? h('span', { className: 'bt-effort-tag' }, t('Default')) : null,
-        h('span', { className: 'bt-effort-val' }, active.label),
-        picked !== undefined || !hasDefault
-          ? h('button', {
-              type: 'button', className: 'bt-effort-reset', 'aria-label': t('Default'),
-              disabled: picked === undefined, onClick: () => commit(undefined),
-            }, h(ResetIcon))
-          : null)),
-    h('div', {
-      ref: track, className: 'bt-effort-track', role: 'slider', tabIndex: 0,
-      'aria-label': t('Thinking level'), 'aria-valuemin': 0, 'aria-valuemax': stops.length - 1,
-      'aria-valuenow': activeIndex, 'aria-valuetext': active.label,
-      'data-dragging': dragRatio !== null ? '' : undefined,
-      style: { '--bt-effort-p': ratio },
-      onPointerDown, onPointerMove,
-      onPointerUp: finishDrag, onPointerCancel: finishDrag, onLostPointerCapture: finishDrag,
-      onKeyDown,
-    },
-    h('span', { className: 'bt-effort-fill', 'aria-hidden': true }),
-    stops.map((stop, index) => {
-      const dotRatio = stops.length <= 1 ? 1 : index / (stops.length - 1)
-      return h('span', {
-        key: stop.effort ?? 'default',
-        className: 'bt-effort-dot',
-        'data-filled': dotRatio <= ratio + 0.001 || undefined,
-        style: { '--bt-dot-p': dotRatio },
-        'aria-hidden': true,
-      })
-    }),
-    h('span', { className: 'bt-effort-knob', 'aria-hidden': true })))
+  return h(Slider, {
+    label: t('Thinking level'),
+    headerLabel: t('Thinking level'),
+    stops: stops.map(stop => ({ key: stop.effort ?? 'default', value: stop.effort, label: stop.label })),
+    activeIndex,
+    defaultTag: picked === undefined && hasDefault ? t('Default') : '',
+    valueLabel: active.label,
+    showDots: true,
+    onDragChange: activeDrag => { dragging.current = activeDrag },
+    onChange: effort => setPicked(effort),
+    onCommit: effort => commit(effort),
+    onReset: picked !== undefined || !hasDefault ? () => commit(undefined) : null,
+    resetLabel: t('Default'),
+    resetDisabled: picked === undefined,
+    resetClassName: 'bt-effort-reset',
+  })
 }
 
 // The stable id of a provider group: the models' provider, never the display name,
@@ -292,6 +239,7 @@ export function ModelGroupList({ groups, current, currentId, defaultModel, onPic
         onClick: () => onPick(model.ref),
       },
       h('span', { className: 'bt-menu-label' }, nameOf(model)),
+      model.needsKey ? h('span', { className: 'bt-menu-hint' }, t('Needs an API key')) : null,
       model.ref === defaultModel ? h('span', { className: 'bt-menu-hint' }, t('Default')) : null,
       h('span', { className: 'bt-model-tick', 'aria-hidden': true }, model.ref === current ? h(CheckIcon) : null))) : null)
   })
@@ -332,98 +280,6 @@ export function ModelRows({ roster, current, onPick, query = '', filtering = fal
 
 export const Caret = () => h('svg', { className: 'bt-model-caret', width: 12, height: 12, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: 'M5.5 8l4.5 4.5L14.5 8' }))
 
-// A menu that opens under its trigger, or above when the window has no room below. A
-// click outside, Escape, or a scroll outside it closes it.
-export function useAnchoredMenu(minWidth = 240) {
-  const [anchor, setAnchor] = useState(null)
-  const [place, setPlace] = useState(null)
-  const [shownPlace, leaving] = useLinger(place, MENU_EXIT_MS)
-  const button = useRef(null)
-  const menu = useRef(null)
-  useLayoutEffect(() => registerPopupOwner(button, menu), [button, menu])
-  const tick = useViewport()
-  const close = () => { setAnchor(null); setPlace(null) }
-  useFocusScope(menu, place !== null, { menu: true, close })
-  useEffect(() => {
-    if (place === null) return undefined
-    const onDown = (event) => {
-      if (menu.current?.contains(event.target) || button.current?.contains(event.target)) return
-      close()
-    }
-    const onKey = (event) => {
-      if (stepMenuFocus(menu.current, event, button.current)) return
-      if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) { event.stopPropagation(); close(); button.current?.focus() }
-    }
-    const onScroll = (event) => { if (!menu.current?.contains(event.target)) close() }
-    window.addEventListener('mousedown', onDown)
-    window.addEventListener('keydown', onKey, true)
-    window.addEventListener('scroll', onScroll, true)
-    return () => {
-      window.removeEventListener('mousedown', onDown)
-      window.removeEventListener('keydown', onKey, true)
-      window.removeEventListener('scroll', onScroll, true)
-    }
-  }, [place])
-  const open = () => setAnchor({})
-  // Re-reads the trigger's rect whenever the visible viewport moves: the menu
-  // tracks its anchor through the on-screen keyboard, not past it.
-  useLayoutEffect(() => {
-    if (anchor === null || !button.current) return
-    const rect = button.current.getBoundingClientRect()
-    const width = Math.min(Math.max(minWidth, rect.width), window.innerWidth - 16)
-    const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))
-    const below = viewBottom() - rect.bottom
-    setPlace(below >= 260 || below >= rect.top
-      ? { left, width, top: rect.bottom + 4, maxHeight: below - 16, '--bt-origin': 'top right' }
-      : { left, width, bottom: viewBottom() - rect.top + 4, maxHeight: rect.top - 16, '--bt-origin': 'bottom right' })
-  }, [anchor, tick, minWidth])
-  return { isOpen: place !== null, shownPlace, leaving, button, menu, open, close }
-}
-
-// The same menu opened in the flow under its trigger, so what follows it moves with it.
-// A click outside the group (trigger, list, and what sits under them) or Escape closes it.
-export function useInlineMenu() {
-  const [isOpen, setOpen] = useState(false)
-  const root = useRef(null)
-  const button = useRef(null)
-  const menu = useRef(null)
-  const close = () => setOpen(false)
-  useEffect(() => {
-    if (!isOpen) return undefined
-    const onDown = (event) => { if (!root.current?.contains(event.target)) close() }
-    const onKey = (event) => {
-      if (stepMenuFocus(menu.current, event, button.current)) return
-      if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) { event.stopPropagation(); close(); button.current?.focus() }
-    }
-    window.addEventListener('mousedown', onDown)
-    window.addEventListener('keydown', onKey, true)
-    return () => {
-      window.removeEventListener('mousedown', onDown)
-      window.removeEventListener('keydown', onKey, true)
-    }
-  }, [isOpen])
-  return { isOpen, root, button, menu, open: () => setOpen(true), close }
-}
-
-// Content that grows from nothing and shrinks back to nothing in the flow, so what
-// follows it moves with it. It stays mounted for the length of the shrink and keeps what
-// it last showed meanwhile; a quick reopen turns the move around where it stands.
-export function Collapse({ open, children }) {
-  const [shown] = useLinger(open, SPRING_SHAPE.duration)
-  const [expanded, setExpanded] = useState(open)
-  const box = useRef(null)
-  const last = useRef(children)
-  if (open) last.current = children
-  useLayoutEffect(() => {
-    // Reading the height settles the collapsed layout first, so the opening has a start.
-    if (open) void box.current?.offsetHeight
-    setExpanded(open)
-  }, [open])
-  if (!shown) return null
-  return h('div', { ref: box, className: 'bt-collapse', 'data-open': expanded || undefined },
-    h('div', { className: 'bt-collapse-in' }, open ? children : last.current))
-}
-
 // A local agent's list comes from its CLI, which only its own menu asks: the menu opens
 // at once and fills in when the CLI has answered.
 export function useAgentModels(actions) {
@@ -444,17 +300,15 @@ function useModelPicker({ bot, roster, actions, run, onPick, onPickEffort, withE
   const shown = modelOf({ ...bot, model: current }, roster)
   const local = isLocalRoute(current)
   const served = servedOf(roster, current)
-  const reasoning = useEfforts(served, withEfforts ? current : undefined, actions)
+  const [opening, setOpening] = useState(0)
+  const [query, setQuery] = useState('')
+  const reasoning = useEfforts(served, withEfforts ? current : undefined, actions, opening)
   // The level the Bot runs on: its pick when the model serves it, else the model's own.
   const picked = reasoning?.efforts?.some(effort => effort.id === bot.effort) ? bot.effort : undefined
   const currentEffort = picked ?? reasoning?.defaultEffort
   const effortLabel = currentEffort === undefined
     ? (reasoning?.efforts?.length > 0 ? t('Default') : undefined)
     : reasoning.efforts.find(effort => effort.id === currentEffort)?.name ?? currentEffort
-  // Each opening is a new number, so the rows start from the current model again even
-  // when the previous menu is still playing its exit animation under a quick reopen.
-  const [opening, setOpening] = useState(0)
-  const [query, setQuery] = useState('')
   const models = modelsFor(roster.models, current)
   return {
     bot, roster, shown, current, inherited, local, reasoning, picked, effortLabel, models, opening, query, setQuery, reading, withEfforts,
@@ -463,7 +317,10 @@ function useModelPicker({ bot, roster, actions, run, onPick, onPickEffort, withE
     // DSH settings can change the list at any time, so opening asks again.
     opened: () => {
       if (local) readModels(routeOf(current))
-      else void actions?.refreshModels?.()
+      else {
+        effortCache.clear()
+        void actions?.refreshModels?.()
+      }
       setQuery('')
       setOpening(count => count + 1)
     },
@@ -476,17 +333,36 @@ function useModelPicker({ bot, roster, actions, run, onPick, onPickEffort, withE
   }
 }
 
-const modelTrigger = (picker, { wide, button, isOpen, onClick }) => {
+const modelTrigger = (picker, { wide, compact, disabled, button, isOpen, onClick, unsetLabel }) => {
   const { shown, models, withEfforts, effortLabel, inherited } = picker
+  const emptyLabel = unsetLabel ?? t('Choose a model')
+  const accessibleName = unsetLabel !== undefined ? `${picker.bot.name}: ${shown?.name ?? unsetLabel}` : t('Model: {model}', { model: shown?.name ?? t('none') })
+  if (compact) {
+    const sub = withEfforts && effortLabel !== undefined ? effortLabel : null
+    return h('button', {
+      ref: button, type: 'button', className: 'bt-model-trigger bt-model-trigger-compact',
+      disabled,
+      'aria-haspopup': 'menu', 'aria-expanded': isOpen,
+      'aria-label': accessibleName,
+      title: shown ? (sub ? `${shown.name} · ${sub}` : shown.name) : emptyLabel,
+      'data-missing': shown !== undefined && !shown.served && models.length > 0 ? '' : undefined,
+      'data-empty': !shown || undefined,
+      onClick,
+    },
+    h('span', { className: 'bt-model-name' }, shown?.name ?? emptyLabel),
+    sub ? h('span', { className: 'bt-model-compact-effort' }, sub) : null,
+    h(Caret))
+  }
   return h('button', {
     ref: button, type: 'button', className: 'bt-model-trigger', 'data-wide': wide || undefined,
-    'aria-haspopup': 'menu', 'aria-expanded': isOpen, 'aria-label': t('Model: {model}', { model: shown?.name ?? t('none') }),
+    disabled,
+    'aria-haspopup': 'menu', 'aria-expanded': isOpen, 'aria-label': accessibleName,
     'data-missing': shown !== undefined && !shown.served && models.length > 0 ? '' : undefined, onClick,
     'data-empty': !shown || undefined,
   },
   h('span', { className: 'bt-model-copy' },
     h(wide ? 'span' : Fragment, wide ? { className: 'bt-model-label' } : null,
-    h('span', { className: 'bt-model-name' }, shown?.name ?? t('Choose a model')),
+    h('span', { className: 'bt-model-name' }, shown?.name ?? emptyLabel),
     shown ? h('span', { className: 'bt-model-provider' }, shown.served || models.length === 0
       ? (!withEfforts || effortLabel === undefined ? shown.provider : `${shown.provider} · ${effortLabel}`)
       : t('{provider} · not available', { provider: shown.provider })) : null),
@@ -512,7 +388,10 @@ const modelSearch = ({ models, query, setQuery }, menu) => {
     })) : null
 }
 
-const modelScroll = ({ roster, models, current, local, reading, opening, query }, pick) => h('div', { className: 'bt-model-scroll' },
+const modelScroll = ({ roster, models, current, local, reading, opening, query }, pick, unsetLabel) => h('div', { className: 'bt-model-scroll' },
+  unsetLabel !== undefined ? h('button', { type: 'button', role: 'menuitemradio', 'aria-checked': current === undefined, onClick: () => pick(null) },
+    h('span', { className: 'bt-menu-label' }, unsetLabel),
+    h('span', { className: 'bt-model-tick', 'aria-hidden': true }, current === undefined ? h(CheckIcon) : null)) : null,
   models.length > 0 ? h(ModelRows, { roster: { ...roster, models }, current, onPick: pick, query, opening })
     : local ? null : h('div', { className: 'bt-model-none' }, t('No models are set up in DeepSeek Harness yet.')),
   reading ? h('div', { className: 'bt-model-none' }, t('Reading models…')) : null)
@@ -531,11 +410,23 @@ export function ModelMenu(props) {
 }
 
 // A Thinking section at the foot of the menu lists the levels of the shown model when it has them.
-function PopupModelMenu({ bot, roster, actions, run, wide = false, onPick, onPickEffort, withEfforts = true, fallbackModel }) {
-  const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240)
+function PopupModelMenu({ bot, roster, actions, run, wide = false, compact = false, disabled = false, align = 'right', onPick, onPickEffort, withEfforts = true, fallbackModel, unsetLabel, portalRef, openRef }) {
+  const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240, align)
   const picker = useModelPicker({ bot, roster, actions, run, onPick, onPickEffort, withEfforts, fallbackModel })
   const { manage, hasEfforts } = picker
   const hasModels = picker.models.length > 0
+  useEffect(() => {
+    if (!openRef) return undefined
+    openRef.current = () => {
+      if (disabled) return
+      button.current?.focus?.()
+      if (!isOpen) {
+        picker.opened()
+        open()
+      }
+    }
+    return () => { openRef.current = undefined }
+  }, [openRef, disabled, isOpen, picker, open, button])
   useLayoutEffect(() => {
     if (!wide || typeof ResizeObserver !== 'function') return
     const provider = button.current?.querySelector('.bt-model-provider')
@@ -547,23 +438,24 @@ function PopupModelMenu({ bot, roster, actions, run, wide = false, onPick, onPic
     return () => observer.disconnect()
   }, [wide, button, picker.shown?.provider, picker.shown?.served, picker.effortLabel, withEfforts, hasModels])
   const toggle = () => {
+    if (disabled) return
     if (isOpen) { close(); return }
     picker.opened()
     open()
   }
   const pick = (ref) => {
     close()
-    picker.choose(ref)
+    if (!disabled) picker.choose(ref)
   }
   return h(Fragment, null,
-    modelTrigger(picker, { wide, button, isOpen, onClick: toggle }),
+    modelTrigger(picker, { wide, compact, disabled, button, isOpen, onClick: toggle, unsetLabel }),
     shownPlace ? createPortal(h('div', { ref: menu, className: `bt-menu bt-model-menu${shownPlace.bottom !== undefined ? ' bt-menu-up' : ''}`, 'data-wide': wide || undefined, role: 'menu', 'aria-label': modelMenuLabel(bot), style: shownPlace, 'data-leaving': leaving || undefined },
       modelSearch(picker, menu),
-      modelScroll(picker, pick),
+      modelScroll(picker, pick, unsetLabel),
       hasEfforts || manage ? h('div', { className: 'bt-model-foot' },
         hasEfforts ? h(EffortBar, { reasoning: picker.reasoning, current: picker.picked, onPick: picker.chooseEffort }) : null,
         hasEfforts && manage ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
-        manage ? manageButton(manage, close) : null) : null), document.body) : null)
+        manage ? manageButton(manage, close) : null) : null), portalRef?.current ?? document.body) : null)
 }
 
 // The list opens under the trigger and pushes what follows it down; the Thinking slider
@@ -703,9 +595,10 @@ function setupChoices(actions) {
 // plugin's model sign-in entry renders here with the plugin's own operations.
 export function DeepSeekSignIn({ useUi, actions }) {
   const open = useUi(state => state.signIn)
-  const entry = open ? actions.signInEntry?.() : null
+  const [shown, leaving] = useLinger(open, 160)
+  const entry = shown ? actions.signInEntry?.() : null
   if (!entry) return null
-  return h(SignInHost, { key: open, entry, actions })
+  return h(SignInHost, { key: shown, entry, actions, leaving })
 }
 
 function makeSourceHook(source) {
@@ -714,25 +607,31 @@ function makeSourceHook(source) {
   }
 }
 
-function SignInHost({ entry, actions }) {
+function SignInHost({ entry, actions, leaving = false }) {
   const [ops] = useState(() => entry.inject?.() ?? {})
   const close = () => actions.closeSignIn()
   const [hooks] = useState(() => ({ useAccount: makeSourceHook(ops.hooks.account), useTheme: makeSourceHook(ops.hooks.theme) }))
   return h(entry.component, {
     ...ops,
     ...hooks,
+    leaving,
     t: actions.accountT(),
     complete: close,
-    useApiKey: () => { close(); actions.openHarnessOnboarding('deepseek-official') },
+    useApiKey: () => {
+      close()
+      if (typeof actions.openHarnessOnboarding === 'function') actions.openHarnessOnboarding('deepseek-official')
+      else actions.openModels?.()
+    },
   })
 }
 
 export const MODEL_CSS = `
-.bt-model-trigger{display:inline-flex;align-items:center;gap:8px;max-width:100%;min-width:0;height:auto;min-height:32px;padding:4px 8px 4px 10px;border:0;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer;transition:background-color .12s ease}
+.bt-model-trigger{display:inline-flex;align-items:center;gap:8px;box-sizing:border-box;max-width:100%;min-width:0;height:auto;min-height:32px;padding:4px 8px 4px 10px;border:0;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer;transition:background-color .12s ease}
 .bt-model-trigger:hover,.bt-model-trigger[aria-expanded=true]{background:var(--bt-active)}
 .bt-model-trigger:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .bt-model-trigger[data-missing] .bt-model-provider{color:var(--bt-danger)}
 .bt-model-trigger[data-wide]{display:flex;flex:0 1 auto;width:auto;min-width:min(200px,100%);max-width:min(340px,100%);height:34px;min-height:34px;box-sizing:border-box;padding:0 10px 0 12px;justify-content:space-between;border-radius:8px;border:.5px solid var(--bt-line-2);background:var(--bt-hover);font-size:13px;font-weight:450;outline:none}
+:is(.bt-drawer-model,.bt-field) .bt-model-trigger[data-wide]{width:100%;max-width:100%}
 .bt-model-trigger[data-wide]:hover,.bt-model-trigger[data-wide][aria-expanded=true]{background:var(--bt-active)}
 .bt-model-trigger[data-wide]:focus-visible{outline:none;border-color:var(--bt-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--bt-accent) 22%,transparent)}
 .bt-model-trigger[data-wide] .bt-model-copy{flex-direction:row;align-items:center;gap:6px;flex:1}
@@ -810,7 +709,7 @@ menus use, with the menu item's hover, focus ring and a caret that points at the
 .bt-model-tick svg{animation:bt-check-pop ${SPRING_POP.duration}ms ${SPRING_POP.easing} 60ms backwards}
 .bt-model-none{padding:8px;font-size:13px;line-height:18px;color:var(--bt-ink-2)}
 /* DSH centers the message column inside its scroll padding, which can sit a few px off this dock's center; the side shadows keep the band over the column's edges. */
-.bt-model-dock{width:100%;max-width:var(--dsh-chat-content-width,748px);margin:0 auto;display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:0 0 10px;box-sizing:border-box;background:var(--bt-main);box-shadow:-12px 0 0 var(--bt-main),12px 0 0 var(--bt-main);animation:bt-model-in ${SPRING_POP.duration}ms ${SPRING_POP.easing} backwards}
+.bt-model-dock{width:100%;max-width:var(--bt-chat-w,748px);margin:0 auto;display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:0 0 10px;box-sizing:border-box;background:var(--bt-main);box-shadow:-12px 0 0 var(--bt-main),12px 0 0 var(--bt-main);animation:bt-model-in ${SPRING_POP.duration}ms ${SPRING_POP.easing} backwards}
 /* The scroll box clips at its padding edge, so 3px of padding keeps the chips' focus rings visible; the negative margins cancel it so the chips stay in place. */
 .bt-model-chips{display:flex;flex-wrap:wrap;gap:6px;box-sizing:border-box;padding:3px;margin:-3px 0 -3px 27px;max-width:min(566px,calc(100% - 27px));max-height:min(246px,calc(36vh + 6px));max-height:min(246px,calc(36dvh + 6px));overflow-y:auto;scrollbar-width:thin}
 .bt-model-choice-group{display:flex;flex-direction:column;gap:6px;width:100%;min-width:0}

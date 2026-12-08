@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { createServer } from 'node:net'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
-import { connectImap } from '../src/host/connectors/mail/transport.js'
+import { connectGmail, connectImap } from '../src/host/connectors/mail/transport.js'
 
 const execFileP = promisify(execFile)
 const account = {
@@ -102,6 +102,30 @@ test('an IMAP failure cancels a real nodemailer verification socket', async (t) 
   await closed.promise
 })
 
+test('cancelling verification retires IMAP and closes a stalled SMTP socket', { timeout: 5000 }, async (t) => {
+  const accepted = Promise.withResolvers()
+  const closed = Promise.withResolvers()
+  const server = createServer(socket => {
+    t.after(() => socket.destroy())
+    socket.on('error', () => {})
+    socket.on('close', closed.resolve)
+    accepted.resolve()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const fake = transport()
+  const nodemailer = await import('nodemailer')
+  const controller = new AbortController()
+  const pending = connectImap({
+    ...account, smtp: { host: '127.0.0.1', port: server.address().port, secure: false },
+  }, { signal: controller.signal, modules: { ImapFlow: fake.modules.ImapFlow, nodemailer } })
+  const rejected = assert.rejects(pending, { name: 'TimeoutError' })
+  await accepted.promise
+  controller.abort(new DOMException('Verification timed out', 'TimeoutError'))
+  await Promise.all([rejected, closed.promise])
+  assert.equal(fake.imap.closed, true)
+})
+
 test('a verified SMTP transport opens a fresh socket when sending', async (t) => {
   let connections = 0
   const server = createServer(socket => {
@@ -158,4 +182,95 @@ test('a mail is parsed by mailparser, loaded on the first read', async () => {
   const { messages } = await session.read({ uid: 1 })
   assert.equal(messages[0].subject, '中文')
   await session.close()
+})
+
+test('IMAP reads HTML when multipart mail has no usable plain text', async (t) => {
+  const fake = transport()
+  const html = [
+    'Content-Type: text/html; charset=utf-8', '',
+    '<html><style>unused style</style><p>HTML &amp; 正文</p><p>Second<br>Line</p></html>',
+  ]
+  const plain = 'Content-Type: text/plain; charset=utf-8'
+  const multipart = (textPart = [], htmlPart = html) => [
+    'Content-Type: multipart/alternative; boundary="body"', '', ...textPart,
+    '--body', ...htmlPart, '--body--',
+  ]
+  const encodedHtml = [
+    'Content-Type: text/html; charset=iso-8859-1',
+    'Content-Transfer-Encoding: quoted-printable', '',
+    '<p>Jos=E9 &amp; Mira&nbsp;<BR />Lunch</p>=',
+    '<table><tr><th>Dish  of the day</th><td>Salad</td></tr></table>',
+  ]
+  const mixed = [
+    'Content-Type: multipart/mixed; boundary="mixed"', '', '--mixed',
+    ...multipart(['--body', plain, '', ''], encodedHtml),
+    '--mixed', 'Content-Type: text/html; charset=utf-8',
+    'Content-Disposition: attachment; filename="menu.html"', '',
+    '<p>Attached menu</p>', '--mixed--',
+  ]
+  const htmlText = 'HTML & 正文\nSecond\nLine'
+  const cases = [
+    ['empty plain part', multipart(['--body', plain, '', '']), htmlText],
+    ['whitespace-only plain part', multipart(['--body', plain, '', '   ']), htmlText],
+    ['empty base64 plain part', multipart(['--body', plain, 'Content-Transfer-Encoding: base64', '', '']), htmlText],
+    ['missing plain part', multipart(), htmlText],
+    ['useful plain part', multipart(['--body', plain, '', '  Keep the plain body.  ']), '  Keep the plain body.  '],
+    ['standalone plain body', [plain, '', 'Plain body.'], 'Plain body.'],
+    ['standalone HTML body', html, 'HTML & 正文\n\nSecond\nLine'],
+    ['encoded HTML with a separate attachment', mixed, 'José & Mira\nLunch\nDish  of the day\tSalad', 'menu.html'],
+  ]
+  const messagesByUid = new Map(cases.map(([, body], index) => {
+    const uid = index + 1
+    const messageId = `<${uid}@example.invalid>`
+    const inReplyTo = uid === 2 ? '<1@example.invalid>' : undefined
+    const source = Buffer.from([
+      'From: sender@example.invalid', 'To: reader@example.invalid', `Subject: Message ${uid}`,
+      `Message-ID: ${messageId}`, ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`] : []),
+      'MIME-Version: 1.0', ...body,
+    ].join('\r\n'))
+    return [uid, { uid, source, envelope: { messageId, inReplyTo } }]
+  }))
+  fake.modules.ImapFlow.prototype.getMailboxLock = async () => ({ release() {} })
+  fake.modules.ImapFlow.prototype.fetchOne = async uid => messagesByUid.get(uid)
+  fake.modules.ImapFlow.prototype.search = async () => [1, 2]
+  fake.modules.ImapFlow.prototype.fetch = async function* (uids) {
+    for (const uid of uids) yield messagesByUid.get(uid)
+  }
+  const session = await connectImap(account, { modules: fake.modules })
+  t.after(() => session.close())
+
+  for (const [index, [name, , expected, attachment]] of cases.entries()) {
+    await t.test(name, async () => {
+      const { messages } = await session.read({ uid: index + 1 })
+      assert.equal(messages[0].text, expected)
+      assert.deepEqual(messages[0].attachments.map(file => file.filename), attachment === undefined ? [] : [attachment])
+    })
+  }
+  await t.test('both messages in a thread use the fallback', async () => {
+    const { messages } = await session.read({ uid: 1, thread: true })
+    assert.deepEqual(messages.map(message => [message.uid, message.text]), [[1, htmlText], [2, htmlText]])
+  })
+})
+
+test('Gmail preserves plain text and renders ordinary HTML using the shared fallback', async () => {
+  const mailPart = (type, data) => ({ mimeType: `text/${type}`, body: { data: Buffer.from(data).toString('base64url') } })
+  const html = mailPart('html', '<p><a title="Lunch < 2pm">Menu</a>&nbsp;<br>Soup&nbsp;&amp; salad</p>')
+  const makeMessage = (id, text) => ({
+    id, payload: { mimeType: 'multipart/alternative', parts: [mailPart('plain', text), html] },
+  })
+  const messages = {
+    plain: makeMessage('plain', '  Keep this text.  '),
+    html: makeMessage('html', ' '),
+  }
+  const session = connectGmail(account, {
+    token: () => 'fixture',
+    fetch: async url => {
+      const id = new URL(url).pathname.split('/').at(-1)
+      return Response.json(messages[id])
+    },
+  })
+  const plain = await session.read({ uid: 'plain' })
+  assert.equal(plain.messages[0].text, '  Keep this text.  ')
+  const fallback = await session.read({ uid: 'html' })
+  assert.equal(fallback.messages[0].text, 'Menu\nSoup & salad')
 })

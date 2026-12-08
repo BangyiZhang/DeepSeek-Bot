@@ -28,6 +28,9 @@ export function SettingsForm(props: SettingsFormProps) {
             {props.langs.map(option => <Text key={option.id} modifiers={[tag(option.id)]}>{option.label}</Text>)}
           </Picker>
           <Toggle label={props.labels.banners} isOn={props.banners} onIsOnChange={props.onBanners} />
+          <Picker label={props.labels.enter} selection={props.enter} onSelectionChange={value => props.onEnter(String(value))} modifiers={[pickerStyle('menu')]}>
+            {props.enters.map(option => <Text key={option.id} modifiers={[tag(option.id)]}>{option.label}</Text>)}
+          </Picker>
         </Section>
         <Section title={props.labels.team}>
           {props.team.map(link)}

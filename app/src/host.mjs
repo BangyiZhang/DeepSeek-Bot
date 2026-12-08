@@ -3,6 +3,7 @@
 // on a loopback port and reports the launch URL over IPC. With DS_BOT_CHECK, the path of a JSON list
 // of Session ids, it boots the first-run check's profile instead and reports which of them it cannot read.
 // Follows DeepSeek Harness apps/desktop-host/src/index.ts (MIT); see NOTICE.
+import './install-socket-tos-guard.mjs'
 import { readFileSync } from 'node:fs'
 import { inspect } from 'node:util'
 import { loadLayeredEnv, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
@@ -33,6 +34,15 @@ async function main() {
   const office = check === undefined ? reconcileOfficeRuntime(profile) : { patchFiles: [] }
   // ds-bot reads the payload's Node for the Office commands it runs itself.
   if (office.node !== undefined) process.env.DS_BOT_OFFICE_NODE = office.node
+  // ds-bot's plugin runtime reuses the bundled pnpm for npm-packaged MCP presets
+  // when neither npx nor pnpm is installed on the user's PATH.
+  if (pnpm !== undefined) {
+    process.env.DS_BOT_PACKAGE_MANAGER = JSON.stringify({
+      command: process.execPath,
+      args: ['--expose-internals', pnpm],
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+    })
+  }
   const application = runProfile({
     environment: loadLayeredEnv('dsh'),
     profile: check === undefined ? PROFILE : CHECK_PROFILE,

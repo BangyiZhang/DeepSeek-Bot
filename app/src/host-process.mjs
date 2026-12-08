@@ -13,8 +13,22 @@ export function hostExecutable(runtimeDir, platform = process.platform) {
     : process.execPath
 }
 
-// The web server prints its launch URL, and the launch token in it opens the Host.
-const redact = (text) => text.replace(/([?&]token=)[^&\s]+/gu, '$1<hidden>')
+// The web server prints its launch URL, and the launch token or proxy credentials in it must never surface.
+const redact = (text) => {
+  let out = text
+  if (out.includes('token=')) out = out.replace(/([?&]token=)[^&\s]+/gu, '$1<hidden>')
+  if (out.includes('://') && out.includes('@')) out = out.replace(/((?:https?|socks(?:4a?|5h?)?):\/\/)[^/\s"'<>@]+@/giu, '$1<hidden>@')
+  return out
+}
+
+// Command-line Git config inherited from a parent shell breaks the Bots' terminal tool:
+// dsh-subprocess's scrubbedParentEnv() strips GIT_CONFIG_KEY_n but keeps GIT_CONFIG_COUNT
+// and GIT_CONFIG_VALUE_n, and git then exits 128 on a missing key (#2291). The whole group
+// is dropped at this child-env boundary — as in ds-bot/src/host/git-config-env.js — while
+// GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM / GIT_CONFIG_NOSYSTEM stay, and the input is not mutated.
+export const scrubHostEnv = (env) => Object.fromEntries(
+  Object.entries(env).filter(([key]) => !/^GIT_CONFIG_(?:COUNT|PARAMETERS|(?:KEY|VALUE)_\d+)$/iu.test(key)),
+)
 
 // The engine's own report of a failure is on the Host's stderr; the error box
 // gets its tail with the message so the real cause reaches the user.
@@ -22,6 +36,12 @@ export const withLogTail = (message, stderr) => {
   const tail = redact(stderr.trim())
   return tail === '' ? message : `${message}:\n${tail}`
 }
+
+export const hostStoppedMessage = (code, signal) => (
+  typeof signal === 'string' && signal !== ''
+    ? `The DSH Host stopped (exit ${String(code)}, signal ${signal})`
+    : `The DSH Host stopped (exit ${String(code)})`
+)
 
 const settlesWithin = (promise, ms) => new Promise((resolve) => {
   const timer = setTimeout(() => { resolve(false) }, ms)
@@ -41,9 +61,9 @@ export class HostProcess {
   #messageListeners = new Set()
 
   /**
-   * @param {{ entry: string, cwd: string, env: NodeJS.ProcessEnv, pnpm: string, onFailure: (error: Error) => void, output?: (stream: 'stdout' | 'stderr', text: string) => void }} options
+   * @param {{ entry: string, cwd: string, env: NodeJS.ProcessEnv, pnpm: string, onFailure: (error: Error) => void, output?: (stream: 'stdout' | 'stderr', text: string) => void, redactOutput?: boolean }} options
    *   `onFailure` receives the first unexpected failure, also after the Host was ready. `output`
-   *   takes the Host's output with the launch token hidden; by default it goes to this process's.
+   *   takes the Host's output with the launch token hidden (unless `redactOutput: false`); by default it goes to this process's.
    */
   constructor(options, platform = process.platform) { this.#options = options; this.#platform = platform }
 
@@ -53,17 +73,17 @@ export class HostProcess {
    */
   start() {
     this.#ready ??= new Promise((resolve, reject) => {
-      const { entry, cwd, env, pnpm, output = (stream, text) => { process[stream].write(text) } } = this.#options
+      const { entry, cwd, env, pnpm, output = (stream, text) => { process[stream].write(text) }, redactOutput = true } = this.#options
       const child = spawn(hostExecutable(env.DS_BOT_RUNTIME_DIR, this.#platform), ['--expose-internals', entry, pnpm], {
-        cwd, env: { ...env, ELECTRON_RUN_AS_NODE: '1' }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        cwd, env: { ...scrubHostEnv(env), ELECTRON_RUN_AS_NODE: '1' }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       })
       this.#child = child
       this.#rpc = createRpc(child, this.#options.onRequest)
       child.stdout.setEncoding('utf8')
       child.stderr.setEncoding('utf8')
-      child.stdout.on('data', (chunk) => { output('stdout', redact(chunk)) })
+      child.stdout.on('data', (chunk) => { output('stdout', redactOutput ? redact(chunk) : chunk) })
       child.stderr.on('data', (chunk) => {
-        output('stderr', redact(chunk))
+        output('stderr', redactOutput ? redact(chunk) : chunk)
         this.#stderr = (this.#stderr + chunk).slice(-STDERR_TAIL_CHARS)
       })
       child.on('message', (message) => {
@@ -74,9 +94,9 @@ export class HostProcess {
       })
       child.once('error', (error) => { this.#fail(error, reject) })
       this.#exit = new Promise((done) => {
-        child.once('close', (code) => {
+        child.once('close', (code, signal) => {
           this.#rpc?.close()
-          this.#fail(new Error(withLogTail(`The DSH Host stopped (exit ${String(code)})`, this.#stderr)), reject)
+          this.#fail(new Error(withLogTail(hostStoppedMessage(code, signal), this.#stderr)), reject)
           done()
         })
       })

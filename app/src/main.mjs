@@ -5,24 +5,33 @@
 // the team window hides it; the tray brings it back and its Quit ends the app (shell.mjs). Only
 // what the start window and the tray need is imported up front; the rest loads once the start
 // window is up (docs/plans/2026-10-26-start-window.md §11).
-import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
+import './install-socket-tos-guard.mjs'
+import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
+import { createChatGPTSignIn } from './chatgpt-signin.mjs'
+import { createChatGPTRelay } from './chatgpt-relay.mjs'
+import { createChatGPTBridge } from './chatgpt-bridge.mjs'
+import { createProxyBridge } from './proxy-bridge.mjs'
+import { readEnvProxyConfig, readProxyPrefs, stripBrackets, toChromiumProxyConfig, writeProxyPrefs } from './proxy-prefs.mjs'
+import { createWebFetchBridge } from './web-fetch.mjs'
 import { createComputerIndicator, indicatorHtml } from './computer-indicator.mjs'
 import { createComputerCursor } from './computer-cursor.mjs'
 import { badgeCount, createNotifications } from './notifications.mjs'
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { readFile, realpath } from 'node:fs/promises'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { readFile, realpath, writeFile } from 'node:fs/promises'
 import { release } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { canonicalExecPath } from './canonical-path.mjs'
+import { attachContextMenu } from './context-menu.mjs'
 import { disk } from './copy-tree.mjs'
 import { configureIdentity } from './legacy.mjs'
 import { hostPort } from './host-port.mjs'
 import { createLocalUpdates } from './local-update/manager.mjs'
 import { JOB_ID } from './local-update/files.mjs'
 import { windowLifecycle } from './window-lifecycle.mjs'
-import { captureStdio, LogFile } from './logs.mjs'
+import { captureStdio, flushBeforeQuit, LogFile } from './logs.mjs'
+import { locationsFile, readSavedLocations } from './locations.mjs'
 import { Pickers } from './picker-host.mjs'
 import { currentRootOf, driveOf, formatBytes, freeSpace, isEmptyTree, pickFrom, placeOf, rootOf, runningLow } from './place.mjs'
 import { createShell, SHELL_TEXT } from './shell.mjs'
@@ -31,7 +40,12 @@ import { explainOf, StartWindow } from './start-window.mjs'
 import { langOf } from './start/text.mjs'
 import { createDeferredPrompt } from './update-prompt.mjs'
 import { CAPTION_HEIGHT, cssColor, frameOptions, framelessOn, keepVibrancy, materialOf, nativeThemeSource } from './window-frame.mjs'
+import { deferMaximizeOnShow, isAllowedWindowTitle, readWindowBounds, resolveRestoredBounds, watchWindowBounds, WINDOW_BOUNDS_FILE } from './window-bounds.mjs'
+import { pickPreferredLanguageTag } from './locale-match.mjs'
+import { subframeNavigationAllowed } from './frame-navigation.mjs'
 import { zoomKey, zoomLevel } from './zoom-keys.mjs'
+import { matchBrowserViewSurfaceAction, matchForwardedShortcut } from './shortcut-match.mjs'
+import { detectInstalledApps, openInExternalApp, OpenInAppStore, withinRoot } from './open-in-app.mjs'
 
 const { rm } = disk.promises
 
@@ -49,13 +63,23 @@ const IPC = {
   browserImportSources: 'ds-bot:browser-import-sources', browserImportProbe: 'ds-bot:browser-import-probe',
   browserImportPick: 'ds-bot:browser-import-pick',
   browserImportPaste: 'ds-bot:browser-import-paste', browserImportLaunch: 'ds-bot:browser-import-launch',
+  browserImportOpenPermission: 'ds-bot:browser-import-open-permission',
   browserImportLive: 'ds-bot:browser-import-live', browserImportApply: 'ds-bot:browser-import-apply',
   browserImportCancel: 'ds-bot:browser-import-cancel',
   appUpdateState: 'ds-bot:app-update-state', appUpdateCheck: 'ds-bot:app-update-check',
   appUpdateInstall: 'ds-bot:app-update-install', appUpdateOpen: 'ds-bot:app-update-open',
+  appUpdateDownload: 'ds-bot:app-update-download', appUpdateAuto: 'ds-bot:app-update-auto',
   appUpdateChanged: 'ds-bot:app-update-changed',
   idleSeconds: 'ds-bot:idle-seconds', computer: 'ds-bot:computer', computerAction: 'ds-bot:computer-action', computerCursor: 'ds-bot:computer-cursor',
-  notify: 'ds-bot:notify', notifyStatus: 'ds-bot:notify-status', badge: 'ds-bot:badge', openSession: 'ds-bot:open-session',
+  notify: 'ds-bot:notify', notifyStatus: 'ds-bot:notify-status', badge: 'ds-bot:badge',
+  trayBots: 'ds-bot:tray-bots', openSession: 'ds-bot:open-session', openSettings: 'ds-bot:open-settings',
+  syncShortcuts: 'ds-bot:sync-shortcuts', shortcut: 'ds-bot:shortcut',
+  closeActive: 'ds-bot:close-active', closeActiveReply: 'ds-bot:close-active-reply',
+  reloadActive: 'ds-bot:reload-active', reloadActiveReply: 'ds-bot:reload-active-reply',
+  openInAppList: 'ds-bot:open-in-app-list', openInAppOpen: 'ds-bot:open-in-app-open',
+  startDrag: 'ds-bot:start-drag', copyImage: 'ds-bot:copy-image', saveImage: 'ds-bot:save-image',
+  systemLanguage: 'ds-bot:system-language',
+  proxyGet: 'ds-bot:proxy-get', proxySet: 'ds-bot:proxy-set',
 }
 // A cookie export larger than this is not a cookie export.
 const IMPORT_FILE_MAX = 32 * 1024 * 1024
@@ -64,6 +88,8 @@ const MOVE_PROBLEMS = { drive: 'dialog.move.drive', nested: 'dialog.move.nested'
 const MOVE_REASONS = { drive: 'drive', nested: 'nested', workspace: 'workspace', dsh: 'dsh', program: 'program', notEmpty: 'foreign' }
 // A team window that does not say within this time that it shows a card cannot show one.
 const CARD_SHOWN_MS = 2000
+// Maximum wait for the renderer to acknowledge a macOS menu Cmd+W / Cmd+R before falling back.
+const MENU_ACTION_TIMEOUT_MS = 400
 const UPDATE_CHECK_WAIT_MS = 15_000
 const UPDATE_DOWNLOAD_WAIT_MS = 15 * 60_000
 // Under this, the start page notes the drive's free space for the first 10 s (onboarding §3).
@@ -88,14 +114,32 @@ const material = macTitlebar ? undefined : materialOf(process.platform, release(
 configureIdentity(app)
 if (process.env.DS_BOT_SHELL_DATA) app.setPath('userData', process.env.DS_BOT_SHELL_DATA)
 const frameFile = join(app.getPath('userData'), 'start-frame.json')
+const windowBoundsFile = join(app.getPath('userData'), WINDOW_BOUNDS_FILE)
+let cachedSavedBounds
+const savedMainBounds = ({ refresh = false } = {}) => {
+  if (refresh || cachedSavedBounds === undefined) {
+    cachedSavedBounds = resolveRestoredBounds(
+      readWindowBounds(windowBoundsFile),
+      screen.getAllDisplays(),
+      { primary: screen.getPrimaryDisplay() },
+    ) ?? null
+  }
+  return cachedSavedBounds ?? undefined
+}
+const preferredSystemLanguage = () => pickPreferredLanguageTag(
+  app.getPreferredSystemLanguages?.(),
+  app.getLocale?.() || '',
+)
 
 // Loaded once the start window is up (loadModules).
-let BotBrowserGuests, partitionOf, BotViews, isBotId, checkSourceLiveDebug, importFromBrowser, launchBrowserForDebug, listSources, applyCookies, seedOriginsInPartition, CookieImports, parseCookieFile
+let BotBrowserGuests, partitionOf, BotViews, isBotId, probeSource, importFromBrowser, launchBrowserForDebug, listSources, SAFARI_FULL_DISK_ACCESS_URL, safariContainerLibrary, applyCookies, applyImportToTargets, seedOriginsInPartition, CookieImports, parseCookieFile
 let downloadSaver, chooseLocations, defaultPlaces, lang, pickerLabels, pickRoot, programFolder, saveLocations, teamIn, teamsAt, tx, HostProcess
-let copySessions, findTeam, importTeam, restoreSessions, teamInUse, teamSizes, userDshHome, copyData, copyReason, moveProblem, BUNDLES, CHECK_PROFILE, PROFILE, ImportFlow
-let watchReleases, watchUpdates, RELEASE_PAGE, getDshRuntimeVersion, electronUpdater
+let copySessions, findTeam, importTeam, restoreSessions, teamInUse, teamSizes, userDshHome, copyData, copyReason, moveProblem, BUNDLES, CHECK_PROFILE, INSTALL_ANCHOR, PROFILE, RETIRED_BUNDLES, ImportFlow
+let watchReleases, watchUpdates, RELEASE_PAGE, createMacUpdater, resolveMacAppBundle, readAutoUpdate, writeAutoUpdate, getDshRuntimeVersion, electronUpdater
 
 let mainWindow
+let mainReady = false
+let pendingTrayAction
 // Settles once the hidden team window exists.
 let mainCreated
 let startWindow
@@ -103,6 +147,76 @@ let logs
 // Writers to the console that bypass the log: the Host's output goes into the log on its own.
 let rawOutput
 let host
+let chatgpt
+let webFetch
+let proxyBridge
+let appFetch
+let proxyPrefs
+let proxyChromiumAuth = null
+const proxyAuthTriedAt = new Map()
+let cachedEnvProxy = { key: null, value: null }
+let updaterLoginBound = false
+const proxyPrefsFile = () => join(app.getPath('userData'), 'proxy-prefs.json')
+const currentProxyPrefs = () => (proxyPrefs ??= readProxyPrefs(proxyPrefsFile()))
+const routedFetch = (...args) => (appFetch ?? globalThis.fetch)(...args)
+
+function getCachedEnvProxy() {
+  const envFile = places?.dataDir ? join(places.dataDir, '.env') : undefined
+  let statKey = 'none'
+  if (envFile) {
+    try {
+      const info = statSync(envFile)
+      statKey = `${envFile}:${String(info.mtimeMs)}:${String(info.size)}`
+    } catch {
+      statKey = `${envFile}:missing`
+    }
+  }
+  if (cachedEnvProxy.key === statKey && cachedEnvProxy.value !== null) return cachedEnvProxy.value
+  const value = readEnvProxyConfig(process.env, envFile)
+  cachedEnvProxy = { key: statKey, value }
+  return value
+}
+
+function isActiveCustomProxyAuth(authInfo) {
+  return Boolean(authInfo?.isProxy && proxyChromiumAuth
+    && stripBrackets(authInfo.host) === proxyChromiumAuth.host
+    && Number(authInfo.port) === proxyChromiumAuth.port)
+}
+
+/** Match active custom proxy credentials with a 2 s retry guard so bad credentials cannot loop. */
+function resolveProxyLogin(details, authInfo) {
+  if (!isActiveCustomProxyAuth(authInfo)) return null
+  const key = `${authInfo.host}:${String(authInfo.port)}:${details?.url ?? ''}`
+  const now = Date.now()
+  const prev = proxyAuthTriedAt.get(key)
+  if (prev !== undefined && now - prev < 2_000) return null
+  proxyAuthTriedAt.set(key, now)
+  if (proxyAuthTriedAt.size > 64) {
+    for (const [k, ts] of proxyAuthTriedAt) {
+      if (now - ts >= 2_000) proxyAuthTriedAt.delete(k)
+    }
+  }
+  return { username: proxyChromiumAuth.username, password: proxyChromiumAuth.password }
+}
+
+async function applySessionProxy(ses) {
+  if (!ses?.setProxy) return
+  const { config, auth } = toChromiumProxyConfig(currentProxyPrefs())
+  proxyChromiumAuth = auth
+  await ses.setProxy(config)
+}
+
+async function applyProxyToAllSessions() {
+  const { config, auth } = toChromiumProxyConfig(currentProxyPrefs())
+  proxyChromiumAuth = auth
+  proxyAuthTriedAt.clear()
+  const updaterSession = session.fromPartition?.('electron-updater', { cache: false })
+  await Promise.allSettled([
+    Promise.resolve(session.defaultSession?.setProxy?.(config)),
+    Promise.resolve(updaterSession?.setProxy?.(config)),
+    browserGuests ? browserGuests.applyProxy(ses => ses?.setProxy?.(config)) : Promise.resolve(),
+  ])
+}
 // The Host's loopback origin, which the window loads.
 let origin
 let port
@@ -141,6 +255,8 @@ let attempt = 0
 let bootAbort = new AbortController()
 // The Host answered and the window may talk to it without the launch URL.
 let hostReady = false
+// Stops the active did-fail-load listener attached by onReload() on the team window.
+let stopReloadWatch
 // The Host's launch URL: the first window trades it for the Host's cookie.
 let launchUrl
 // The first load of the Host, which mints that cookie. It ends when the first load came
@@ -154,9 +270,15 @@ let downloadsBound = false
 // Quitting during the first run's import (its card or its copy) or a data move waits for it to
 // stop at a safe point, so that it leaves no half team and no temporary copy.
 let copying
+let relaunching = false
 const copyAbort = new AbortController()
+let modulesLoading
 let browserGuests
 let botViews
+let activeShortcuts = []
+const pendingCloseActions = new Map()
+const pendingReloadActions = new Map()
+let menuActionSeq = 0
 let cookieImports
 const cachedImportSources = new Map()
 const activeLiveImports = new Map()
@@ -164,12 +286,13 @@ let liveImportSeq = 0
 // The app's own folder and file picker, on the page of the window that asks (picker-host.mjs).
 const pickers = new Pickers({ ipcMain, getPath: name => app.getPath(name) })
 
-// The team window and the tray: closing the window hides it, the tray is the way back to it and
-// the tray's Quit is the one ordinary way out. Until the hand-off the start window is the one
-// showing, and the way back leads there.
+// The team window and the tray: closing the window hides it, the tray is the way back to it,
+// and quitting goes through the tray (or macOS's application menu Quit / ⌘Q). Until the hand-off
+// the start window is the one showing, and the way back leads there.
 const shell = createShell({
   electron: { app, Menu, Tray, powerMonitor },
   platform: process.platform,
+  osRelease: release(),
   messages: () => shellText(),
   trayImage: () => trayImage(),
   window: () => mainWindow,
@@ -184,6 +307,10 @@ const shell = createShell({
   quit: () => { app.quit() },
   // A tray entry's Stop (or Stop all) goes back to the page, which owns the actions.
   computer: (kind, botId) => { mainWindow?.webContents.send(IPC.computerAction, { kind, botId }) },
+  openSession: (sessionId) => { deliverToMain(IPC.openSession, sessionId) },
+  openSettings: () => { deliverToMain(IPC.openSettings) },
+  settingsAccelerator: 'CommandOrControl+,',
+  createIcon: trayBotIcon,
   busy: () => copying !== undefined,
   // Before the first run has chosen its places there is no window to show, and before the
   // first load of the Host there is no address to load.
@@ -202,8 +329,15 @@ const macLifecycle = macTitlebar ? windowLifecycle({
   hideWindow: target => shell.hide(target),
   allowClose: () => shell.isQuitting() || shell.isSessionEnding(),
 }) : undefined
+app.on('login', (event, _webContents, details, authInfo, callback) => {
+  if (!isActiveCustomProxyAuth(authInfo)) return
+  event.preventDefault()
+  const creds = resolveProxyLogin(details, authInfo)
+  if (creds) callback(creds.username, creds.password)
+  else callback()
+})
 // The tray icon goes away with the app, and a late answer to the close notice hides nothing.
-app.once('will-quit', () => { shell.dispose(); botViews?.dispose(); updates?.stop(); localUpdates?.close() })
+app.once('will-quit', () => { clearPendingMenuActions(); shell.dispose(); botViews?.dispose(); updates?.stop(); localUpdates?.close(); webFetch?.close(); void chatgpt?.close(); void proxyBridge?.close() })
 
 // A packaged app started through an 8.3 short path or a junction restarts once on the
 // canonical path: the lock below and every path the Host sees then agree with the long
@@ -217,8 +351,8 @@ if (canonical !== undefined) {
 } else {
   logs = new LogFile({ dir: join(app.getPath('userData'), 'logs') })
   rawOutput = captureStdio(logs)
-  app.once('will-quit', () => { logs.flush() })
   console.log(`DS Bot ${app.getVersion()} (${process.platform} ${process.arch}), Electron ${process.versions.electron}`)
+  const bannerAt = Date.now()
   startWindow = new StartWindow({
     electron: { BrowserWindow, ipcMain, screen, shell: electronShell, clipboard, nativeTheme, systemPreferences },
     // 〔保存日志…〕 on the start window's failure cards.
@@ -228,8 +362,40 @@ if (canonical !== undefined) {
     // On Windows the locale is known only once the app is ready.
     lang: () => langOf(app.getLocale()), motion: readStartFrame(frameFile).motion, effects: readStartFrame(frameFile).effects,
     version: app.getVersion(), program: [dirname(process.execPath), process.resourcesPath, app.getAppPath()], log: logs, mainWindow: () => mainWindow,
+    savedBounds: savedMainBounds,
     onRetry: () => { retry().catch(fail) },
-    onReload: () => { mainWindow?.webContents.reload() },
+    onReload: () => {
+      stopReloadWatch?.()
+      stopReloadWatch = undefined
+      const win = mainWindow
+      if (win === undefined || win.isDestroyed()) return
+      const mine = attempt
+      if (hostReady && win.webContents.getURL().startsWith(`${origin}/`)) {
+        const wc = win.webContents
+        const done = () => {
+          if (stopReloadWatch === done) stopReloadWatch = undefined
+          wc.removeListener?.('did-fail-load', onFail)
+          wc.removeListener?.('did-finish-load', done)
+          wc.removeListener?.('did-stop-loading', done)
+        }
+        const onFail = (_event, errorCode, errorDescription, _url, isMainFrame) => {
+          if (isMainFrame === false || errorCode === -3) return
+          done()
+          if (mine === attempt && !stopping) {
+            startWindow.teamViewFailed(new Error(`ERR_LOAD_${String(errorCode)}: ${errorDescription || 'reload failed'}`))
+          }
+        }
+        stopReloadWatch = done
+        wc.on?.('did-fail-load', onFail)
+        wc.once?.('did-finish-load', done)
+        wc.once?.('did-stop-loading', done)
+        wc.reload()
+        return
+      }
+      void connectHost(win).catch((error) => {
+        if (mine === attempt && !stopping && !isAbortedLoad(error)) startWindow.teamViewFailed(error)
+      })
+    },
     // Closing the start window before the hand-off quits: there is no team window yet to stay in
     // the tray with.
     onClose: () => { app.quit() },
@@ -255,9 +421,15 @@ if (canonical !== undefined) {
   // native). Until the team window shows, the failure page says it; after that it is logged, and
   // the team goes on.
   process.on('uncaughtException', (error) => {
-    if (startWindow.revealed) console.error(error)
-    else void fail(error)
+    if (startWindow.revealed) {
+      console.error(error)
+      logs.flush()
+    } else {
+      void fail(error)
+    }
   })
+  let quitStop
+  let quitLogs
   app.on('before-quit', (event) => {
     if (copying !== undefined) {
       // A copy is under way: it stops at a safe point, and the app goes on meanwhile.
@@ -273,11 +445,56 @@ if (canonical !== undefined) {
     shell.beginQuit()
     if (stopped || host === undefined) return
     event.preventDefault()
-    // The Host is already stopping: the quit follows it.
-    if (stopping) { void (hostStop ?? Promise.resolve()).then(() => { app.quit() }); return }
-    void stopHost().then(() => { app.quit() })
+    if (quitStop !== undefined) return
+    // The Host is stopping (or about to stop): drain logs after it stops, then quit once.
+    quitStop = (stopping ? (hostStop ?? Promise.resolve()) : stopHost())
+      .then(() => quitLogs.drain())
+      .finally(() => {
+        quitStop = undefined
+        app.quit()
+      })
   })
-  app.whenReady().then(async () => { shell.install(); await start() }).catch(fail)
+  quitLogs = flushBeforeQuit(app, logs)
+  app.whenReady().then(async () => {
+    startupStep('whenReady', bannerAt)
+    const trayAt = Date.now()
+    shell.install()
+    startupStep('shell.install', trayAt)
+    await start()
+  }).catch(fail)
+}
+
+const startupStep = (step, since) => {
+  console.log(`DS Bot: startup: ${step} took ${String(Date.now() - since)} ms`)
+}
+
+const isAbortedLoad = error => error?.code === 'ERR_ABORTED' || error?.errno === -3
+
+function ensureChatGPT() {
+  if (!chatgpt) {
+    chatgpt = createChatGPTBridge({
+      getSignIn: async () => {
+        const since = Date.now()
+        const signIn = await createChatGPTSignIn({
+          userData: app.getPath('userData'),
+          safeStorage,
+          mockKeychain: process.platform === 'darwin' && Boolean(app.commandLine?.hasSwitch('use-mock-keychain')),
+          fetch: routedFetch,
+          onChange: status => host?.send({ type: 'chatgpt:changed', status }),
+        })
+        console.log(`DS Bot: chatgpt: signIn init took ${String(Date.now() - since)} ms`)
+        return signIn
+      },
+      getRelay: async (signIn) => {
+        const since = Date.now()
+        const relay = await createChatGPTRelay({ signIn, fetch: routedFetch })
+        console.log(`DS Bot: chatgpt: relay init took ${String(Date.now() - since)} ms`)
+        return relay
+      },
+      openExternal: url => electronShell.openExternal(url),
+    })
+  }
+  return chatgpt
 }
 
 function stopHost() {
@@ -287,30 +504,74 @@ function stopHost() {
 }
 
 // A throwaway run (DS_BOT_HOME) asks nothing and shows what a later start shows.
-const startKind = () => (process.env.DS_BOT_HOME || existsSync(join(app.getPath('userData'), 'locations.json')) ? 'later' : 'first')
+function startKind() {
+  if (process.env.DS_BOT_HOME) return 'later'
+  try {
+    return readSavedLocations(locationsFile(app.getPath('userData'))) ? 'later' : 'first'
+  } catch {
+    // Let boot report a read error through the start window instead of treating it as a first run.
+    return 'later'
+  }
+}
 
 async function start() {
+  const menuAt = Date.now()
   setMenu()
   nativeTheme.themeSource = readStartFrame(frameFile).themeSource
   // A packaged app has the icon in its bundle; Electron's own run shows Electron's.
   if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(iconFile)
+  startupStep('setMenu', menuAt)
   await prepare()
   run()
 }
 
 // What the boot needs; a retry after a failure here does what is still missing.
 async function prepare() {
-  // Before the windows: the team window's page is told the Host's origin.
-  if (port === undefined) {
-    port = await hostPort(join(app.getPath('userData'), 'host-port.json'))
-    origin = `http://127.0.0.1:${String(port)}`
-  }
-  await prepareLocalUpdates()
+  // Open the start window first so nothing async (port checks, dynamic imports, or OS keychain
+  // access) blocks the first paint (#2415, #2436). ChatGPT sign-in initializes lazily on first use.
+  const openAt = Date.now()
   startWindow.open(startKind())
-  if (browserGuests === undefined) {
-    await loadModules()
-    handleIpc()
+  startupStep('startWindow.open', openAt)
+  if (!webFetch) {
+    webFetch = createWebFetchBridge({ BrowserWindow, session, configureSession: applySessionProxy, onProxyLogin: resolveProxyLogin })
   }
+  const proxyWork = proxyBridge === undefined
+    ? (async () => {
+        const proxyAt = Date.now()
+        proxyPrefs = readProxyPrefs(proxyPrefsFile())
+        await applyProxyToAllSessions().catch((error) => { console.error('DS Bot: proxy session setup failed:', error) })
+        proxyBridge = await createProxyBridge({
+          getPrefs: () => currentProxyPrefs(),
+          resolveSystemProxy: url => session.defaultSession.resolveProxy(url),
+          getEnvProxy: getCachedEnvProxy,
+          log: console,
+        })
+        appFetch = proxyBridge.createFetch()
+        startupStep('proxyBridge', proxyAt)
+      })()
+    : Promise.resolve()
+  // Before the team window: its preload is told the Host's origin.
+  const portWork = port === undefined
+    ? (async () => {
+        const portAt = Date.now()
+        port = await hostPort(join(app.getPath('userData'), 'host-port.json'))
+        origin = `http://127.0.0.1:${String(port)}`
+        startupStep('hostPort', portAt)
+      })()
+    : Promise.resolve()
+  const modulesWork = (modulesLoading ??= (async () => {
+    const modulesAt = Date.now()
+    await loadModules()
+    startupStep('loadModules', modulesAt)
+    const ipcAt = Date.now()
+    handleIpc()
+    startupStep('handleIpc', ipcAt)
+  })().catch((error) => {
+    modulesLoading = undefined
+    throw error
+  }))
+  await Promise.all([proxyWork, portWork, modulesWork])
+  await prepareLocalUpdates()
   // The team window is made once the start window has painted, already on its final rect, and
   // made again when it is gone for good (a cancelled shutdown kept the app without one), so
   // that the next engine has a window to load into.
@@ -318,16 +579,16 @@ async function prepare() {
 }
 
 async function loadModules() {
-  const [browser, views, sources, cookies, cookieFiles, downloads, firstRun, hostProcess, imports, flows, moves, profile, updatesModule, boot, updater] = await Promise.all([
+  const [browser, views, sources, cookies, cookieFiles, downloads, firstRun, hostProcess, imports, flows, moves, profile, updatesModule, macUpdaterModule, updatePrefsModule, boot, updater] = await Promise.all([
     import('./bot-browser.mjs'), import('./bot-views.mjs'), import('./browser-sources.mjs'), import('./cookie-import.mjs'),
     import('./cookie-parse.mjs'), import('./downloads.mjs'), import('./first-run.mjs'), import('./host-process.mjs'),
     import('./import.mjs'), import('./import-flow.mjs'), import('./move-data.mjs'), import('./profile.mjs'), import('./updates.mjs'),
-    import('@deepseek-ai/dsh-app-boot'), import('electron-updater'),
+    import('./mac-updater.mjs'), import('./update-prefs.mjs'), import('@deepseek-ai/dsh-app-boot'), import('electron-updater'),
   ])
   ;({ BotBrowserGuests, partitionOf } = browser)
   ;({ BotViews, isBotId } = views)
-  ;({ checkSourceLiveDebug, importFromBrowser, launchBrowserForDebug, listSources } = sources)
-  ;({ applyCookies, seedOriginsInPartition, CookieImports } = cookies)
+  ;({ probeSource, importFromBrowser, launchBrowserForDebug, listSources, SAFARI_FULL_DISK_ACCESS_URL, safariContainerLibrary } = sources)
+  ;({ applyCookies, applyImportToTargets, seedOriginsInPartition, CookieImports } = cookies)
   ;({ parseCookieFile } = cookieFiles)
   ;({ downloadSaver } = downloads)
   ;({ chooseLocations, defaultPlaces, lang, pickerLabels, pickRoot, programFolder, saveLocations, teamIn, teamsAt, tx } = firstRun)
@@ -335,15 +596,44 @@ async function loadModules() {
   ;({ copySessions, findTeam, importTeam, restoreSessions, teamInUse, teamSizes, userDshHome } = imports)
   ;({ ImportFlow } = flows)
   ;({ copyData, copyReason, moveProblem } = moves)
-  ;({ BUNDLES, CHECK_PROFILE, PROFILE } = profile)
+  ;({ BUNDLES, CHECK_PROFILE, INSTALL_ANCHOR, PROFILE, RETIRED_BUNDLES } = profile)
   ;({ watchReleases, watchUpdates, RELEASE_PAGE } = updatesModule)
+  ;({ createMacUpdater, resolveMacAppBundle } = macUpdaterModule)
+  ;({ readAutoUpdate, writeAutoUpdate } = updatePrefsModule)
   ;({ getDshRuntimeVersion } = boot)
   electronUpdater = updater.default
-  browserGuests = new BotBrowserGuests({ session, origin: () => origin, devTools: !app.isPackaged })
+  browserGuests = new BotBrowserGuests({
+    session,
+    origin: () => origin,
+    devTools: !app.isPackaged,
+    configureSession: applySessionProxy,
+    onProxyLogin: resolveProxyLogin,
+  })
   botViews = new BotViews({
     window: () => mainWindow, WebContentsView, guests: browserGuests, origin: () => origin, devTools: !app.isPackaged,
     statePath: join(app.getPath('userData'), 'bot-views.json'),
     onChange: state => mainWindow?.webContents.send(IPC.browserViewChanged, state),
+    onProxyLogin: resolveProxyLogin,
+    onInputShortcut: (input) => {
+      const id = matchForwardedShortcut(input, activeShortcuts, process.platform)
+      if (id) {
+        // Return keyboard focus from the child Bot WebContentsView to the app window so
+        // opened palettes, settings, or the composer accept typing immediately.
+        mainWindow?.webContents.focus()
+        mainWindow?.webContents.send(IPC.shortcut, id)
+        return true
+      }
+      const surfaceAction = matchBrowserViewSurfaceAction(input, process.platform)
+      if (surfaceAction === 'close-active') {
+        mainWindow?.webContents.send(IPC.closeActive, { id: 0, fromBrowserView: true })
+        return true
+      }
+      if (surfaceAction === 'reload-active') {
+        mainWindow?.webContents.send(IPC.reloadActive, { id: 0, fromBrowserView: true })
+        return true
+      }
+      return false
+    },
   })
   cookieImports = new CookieImports()
 }
@@ -377,6 +667,8 @@ async function retry() {
 // The handshake of the Host that goes: a window rebuilt before the next engine answers must not
 // load against a Host that is stopped, nor take its cookie for the new one's.
 function forgetHost() {
+  stopReloadWatch?.()
+  stopReloadWatch = undefined
   hostReady = false
   bootstrap = undefined
 }
@@ -440,7 +732,7 @@ async function boot(mine) {
     setPlaces({ dataDir: where.dataDir, workspace: where.workspace })
     importOffer = where.offer
     if (first) startWindow.explain(explainOf({ offered: importOffer !== undefined, team: teamIn(where.dataDir) }))
-    else tellLowSpace(where.freeAtStart)
+    else if (importOffer === undefined) tellLowSpace(where.freeAtStart)
   }
   // Also the check that the data folder can be written.
   mkdirSync(profileDir(), { recursive: true })
@@ -462,7 +754,10 @@ async function boot(mine) {
     if (mine === attempt) hostReady = true
     void acknowledgeLocalUpdate()
     return true
-  }).catch(() => false)
+  }).catch((error) => {
+    if (mine === attempt && !stopping && !isAbortedLoad(error)) startWindow.teamViewFailed(error)
+    return false
+  })
 }
 
 function setPlaces(next) {
@@ -595,7 +890,20 @@ const pnpmEntry = () => join(app.getAppPath(), 'node_modules', 'pnpm', 'bin', 'p
 const runtimeDir = () => app.isPackaged ? process.resourcesPath : join(here, '..', 'build', 'runtime')
 const hostOutput = (stream, chunk) => {
   logs.write('engine', chunk)
-  rawOutput[stream](chunk)
+  rawOutput[stream](/token=|(?::\/\/[^/\s"'<>@]+@)/iu.test(chunk) ? logs.redact(chunk) : chunk)
+}
+
+function dshTelemetryEnv(dataDir) {
+  const out = {}
+  if (process.env.DSH_TELEMETRY_DISABLED === undefined) {
+    let feedbackEnabled = false
+    try {
+      const saved = JSON.parse(readFileSync(join(dataDir, 'bot', 'telemetry.json'), 'utf8'))
+      feedbackEnabled = saved?.dshFeedbackTelemetry === true
+    } catch { /* default off until the user explicitly opts in */ }
+    if (!feedbackEnabled) out.DSH_TELEMETRY_DISABLED = '1'
+  }
+  return out
 }
 
 // The Dev Bot's in-app update controller: packaged macOS builds only, or the isolated acceptance
@@ -631,25 +939,33 @@ async function acknowledgeLocalUpdate() {
 function newHost() {
   // A Host of an attempt that a retry has replaced no longer stands for the start.
   const mine = attempt
-  return new HostProcess({
+  const baseEnv = { ...process.env, ...dshTelemetryEnv(places.dataDir), DSH_HOME: places.dataDir, DS_BOT_PORT: String(port), DS_BOT_APP: '1', ...(localUpdates ? { DS_BOT_LOCAL_UPDATES: '1' } : {}), DS_BOT_APP_VERSION: app.getVersion(), DS_BOT_UI_DIR: join(here, '..', 'ui', 'dist'), DS_BOT_USER_DSH_HOME: userDshHome(), DS_BOT_RUNTIME_DIR: runtimeDir(), ...(app.isPackaged && process.platform === 'darwin' ? { DS_BOT_COMPUTER_HELPER_HOME: join(app.getPath('userData'), 'computer-use') } : {}), ...(places.workspace ? { DS_BOT_WORKSPACE: places.workspace } : {}) }
+  const env = proxyBridge ? proxyBridge.applyHostEnv(baseEnv) : baseEnv
+  const child = new HostProcess({
     entry: join(here, 'host.mjs'),
     cwd: profileDir(),
-    env: { ...process.env, DSH_HOME: places.dataDir, DS_BOT_PORT: String(port), DS_BOT_APP: '1', ...(localUpdates ? { DS_BOT_LOCAL_UPDATES: '1' } : {}), DS_BOT_USER_DSH_HOME: userDshHome(), DS_BOT_RUNTIME_DIR: runtimeDir(), ...(app.isPackaged && process.platform === 'darwin' ? { DS_BOT_COMPUTER_HELPER_HOME: join(app.getPath('userData'), 'computer-use') } : {}), ...(places.workspace ? { DS_BOT_WORKSPACE: places.workspace } : {}) },
+    env,
     pnpm: pnpmEntry(),
     onFailure: (error) => { if (mine === attempt) void fail(error) },
     output: hostOutput,
+    redactOutput: false,
     onRequest: (op, body) => {
       if (!localUpdates) throw new Error('Local application updates are unavailable')
       return localUpdates.dispatch(op, body)
     },
   })
+  child.onMessage(message => {
+    if (message?.type === 'ds-bot:chatgpt') ensureChatGPT().handle(message, response => child.send(response))
+    webFetch?.handle(message, response => child.send(response))
+  })
+  return child
 }
 
 // A failed check is not a failed start: start() rejects, and the copy goes on unchecked.
 function newCheck(home, list) {
   const cwd = join(home, 'profiles', CHECK_PROFILE)
   mkdirSync(cwd, { recursive: true })
-  return new HostProcess({ entry: join(here, 'host.mjs'), cwd, env: { ...process.env, DSH_HOME: home, DS_BOT_CHECK: list, DS_BOT_RUNTIME_DIR: runtimeDir() }, pnpm: pnpmEntry(), onFailure: () => {}, output: hostOutput })
+  return new HostProcess({ entry: join(here, 'host.mjs'), cwd, env: { ...process.env, DSH_HOME: home, DS_BOT_PORT: '0', DS_BOT_CHECK: list, DS_BOT_RUNTIME_DIR: runtimeDir() }, pnpm: pnpmEntry(), onFailure: () => {}, output: hostOutput, redactOutput: false })
 }
 
 /**
@@ -680,11 +996,17 @@ async function startEngine(mine) {
     }, (error) => { console.error('DS Bot: the Sessions the import left out were not copied:', error) })
   }
   if (!shadowedAsked) {
-    const { shadowedBundles, removeShadowed } = await import('./profile-shadow.mjs')
-    const shadowed = shadowedBundles(profileDir(), BUNDLES)
+    const { formatShadowedNames, removeShadowed, shadowedBundles } = await import('./profile-shadow.mjs')
+    const runtimeVersion = (() => { try { return getDshRuntimeVersion?.() } catch { return undefined } })()
+    const shadowed = shadowedBundles(profileDir(), BUNDLES, {
+      retiredNames: RETIRED_BUNDLES,
+      installAnchor: INSTALL_ANCHOR,
+      runtimeVersion,
+    })
     if (shadowed.length > 0 && mine === attempt) {
-      const names = shadowed.map(({ name, version }) => `${name} ${version}`).join(', ')
-      console.warn(`DS Bot: the profile carries its own ${names}, which shadows the bundled copy`)
+      const fullNames = shadowed.map(({ name, version }) => `${name} ${version}`).join(', ')
+      const names = formatShadowedNames(shadowed)
+      console.warn(`DS Bot: the profile carries its own ${fullNames}, which shadows the bundled copy`)
       if (await askCard({ kind: 'shadowed', names }) === 'remove' && mine === attempt) {
         // A failed removal stops the start with the reason, and the next try asks again.
         await removeShadowed(profileDir(), shadowed.map(entry => entry.name)).catch((error) => {
@@ -747,7 +1069,7 @@ async function importStep(mine) {
         if (host === warm) host = undefined
         if (mine === attempt) startWindow.engineDown()
       },
-      copy: options => importTeam({ from: offer.from, to: where.dataDir, workspace: where.workspace, dsh: getDshRuntimeVersion(), ...options }),
+      copy: options => importTeam({ from: offer.from, to: where.dataDir, workspace: where.workspace, dsh: getDshRuntimeVersion(), currentVersion: app.getVersion(), ...options }),
       reasonOf: copyReason,
       progress: setProgress,
       lang: lang(),
@@ -843,7 +1165,13 @@ function handleIpc() {
   })
   ipcMain.on(IPC.badge, (event, count) => {
     if (!fromWindow(event)) return
-    try { app.setBadgeCount(process.platform === 'darwin' || process.platform === 'linux' ? badgeCount(count) : 0) } catch { /* no dock here */ }
+    const value = badgeCount(count)
+    shell.setBadge(value)
+    try { app.setBadgeCount(process.platform === 'darwin' || process.platform === 'linux' ? value : 0) } catch { /* no dock here */ }
+  })
+  ipcMain.on(IPC.trayBots, (event, payload) => {
+    if (!fromWindow(event)) return
+    shell.setBots(payload)
   })
   app.on('browser-window-focus', () => notifications.clear())
   const computerCursor = createComputerCursor({ BrowserWindow, screen, platform: process.platform, log: logs })
@@ -851,8 +1179,38 @@ function handleIpc() {
     if (!fromWindow(event)) return
     void computerCursor.update(entry)
   })
-  app.on('before-quit', () => { computerIndicator.dispose(); computerCursor.dispose() })
-  ipcMain.on(IPC.ready, (event, report) => { if (fromWindow(event)) startWindow.ready(report) })
+  let systemSuspended = false
+  let systemLocked = false
+  const syncSystemPaused = () => {
+    botViews?.setSystemPaused(systemSuspended || systemLocked)
+  }
+  const onSuspend = () => { systemSuspended = true; computerCursor.pause(); syncSystemPaused() }
+  const onResume = () => { systemSuspended = false; syncSystemPaused() }
+  const onLockScreen = () => { systemLocked = true; computerCursor.pause(); syncSystemPaused() }
+  const onUnlockScreen = () => { systemLocked = false; syncSystemPaused() }
+  powerMonitor.on('suspend', onSuspend)
+  powerMonitor.on('lock-screen', onLockScreen)
+  powerMonitor.on('resume', onResume)
+  powerMonitor.on('unlock-screen', onUnlockScreen)
+  app.on('before-quit', () => {
+    pendingTrayAction = undefined
+    powerMonitor.off?.('suspend', onSuspend)
+    powerMonitor.off?.('lock-screen', onLockScreen)
+    powerMonitor.off?.('resume', onResume)
+    powerMonitor.off?.('unlock-screen', onUnlockScreen)
+    computerIndicator.dispose()
+    computerCursor.dispose()
+  })
+  ipcMain.handle(IPC.systemLanguage, (event) => {
+    if (!fromWindow(event)) return ''
+    return preferredSystemLanguage()
+  })
+  ipcMain.on(IPC.ready, (event, report) => {
+    if (!fromWindow(event)) return
+    mainReady = true
+    startWindow.ready(report)
+    flushPendingTrayAction()
+  })
   // It has drawn the whale the start window hands over: the windows cross-fade.
   ipcMain.on(IPC.handoffReady, (event) => { if (fromWindow(event)) startWindow.teamReady() })
   ipcMain.on(IPC.cardShown, (event, id) => { if (fromWindow(event)) cards.get(id)?.shown() })
@@ -867,6 +1225,27 @@ function handleIpc() {
   })
   ipcMain.on(IPC.motion, (event, tier) => { if (fromWindow(event)) writeStartFrame(frameFile, { motion: tier }) })
   ipcMain.on(IPC.effects, (event, tier) => { if (fromWindow(event)) writeStartFrame(frameFile, { effects: tier }) })
+  ipcMain.on(IPC.syncShortcuts, (event, bindings) => {
+    if (!fromWindow(event) || !Array.isArray(bindings)) return
+    activeShortcuts = bindings.slice(0, 64).filter(entry =>
+      entry && typeof entry === 'object' && typeof entry.id === 'string' && typeof entry.code === 'string',
+    ).map(entry => ({
+      id: entry.id,
+      code: entry.code,
+      mod: entry.mod === true,
+      ctrl: entry.ctrl === true,
+      alt: entry.alt === true,
+      shift: entry.shift === true,
+    }))
+  })
+  ipcMain.on(IPC.closeActiveReply, (event, payload) => {
+    if (!fromWindow(event)) return
+    settleMenuAction(pendingCloseActions, payload)
+  })
+  ipcMain.on(IPC.reloadActiveReply, (event, payload) => {
+    if (!fromWindow(event)) return
+    settleMenuAction(pendingReloadActions, payload)
+  })
   ipcMain.handle(IPC.dataLocation, (event) => {
     assertWindow(event)
     return { path: places.dataDir, fixed }
@@ -931,6 +1310,8 @@ function handleIpc() {
       profileName: s.profileName,
       email: s.email ?? null,
       hasCookies: s.hasCookies,
+      cookieCount: typeof s.cookieCount === 'number' ? s.cookieCount : null,
+      needsPermission: s.needsPermission === true,
       inspectUrl: s.inspectUrl ?? null,
       liveDebugReady: s.liveDebugReady === true,
       hasExe: Boolean(s.exe),
@@ -938,9 +1319,14 @@ function handleIpc() {
   })
   ipcMain.handle(IPC.browserImportProbe, async (event, sourceId) => {
     assertWindow(event)
-    const source = await resolveImportSource(sourceId)
-    if (!source) return { liveDebugReady: false }
-    return { liveDebugReady: await checkSourceLiveDebug(source) }
+    const id = String(sourceId ?? '')
+    let source = await resolveImportSource(id)
+    if (!source && id === 'safari:permission' && process.platform === 'darwin') {
+      source = { engine: 'safari', userDataDir: safariContainerLibrary(), needsPermission: true }
+    }
+    if (!source) return { liveDebugReady: false, permissionGranted: false }
+    // Keep probe read-only: do not overwrite cachedImportSources here.
+    return probeSource(source)
   })
   ipcMain.handle(IPC.browserImportPick, async (event) => {
     assertWindow(event)
@@ -968,6 +1354,16 @@ function handleIpc() {
     if (!source) return { launched: false }
     return { launched: launchBrowserForDebug(source) }
   })
+  ipcMain.handle(IPC.browserImportOpenPermission, async (event) => {
+    assertWindow(event)
+    if (process.platform !== 'darwin') return { opened: false }
+    try {
+      await electronShell.openExternal(SAFARI_FULL_DISK_ACCESS_URL)
+      return { opened: true }
+    } catch {
+      return { opened: false }
+    }
+  })
   ipcMain.handle(IPC.browserImportLive, async (event, sourceId, close, requestId) => {
     assertWindow(event)
     // Abort any older in-flight live import so Keychain / browser Allow prompts never stack.
@@ -979,20 +1375,49 @@ function handleIpc() {
     const controller = new AbortController()
     activeLiveImports.set(reqKey, controller)
     try {
-      const source = await resolveImportSource(sourceId)
+      const id = String(sourceId ?? '')
+      let source = await resolveImportSource(id)
       if (controller.signal.aborted) return { canceled: true }
+      // The pre-permission placeholder has its own dedicated id ('safari:permission') distinct
+      // from real Safari profiles ('safari:Default', 'safari:<UUID>'), so retrying it always
+      // re-enumerates Safari profiles cleanly and can never accidentally bypass profile choice.
+      if (id === 'safari:permission') {
+        const fresh = await refreshImportSources()
+        if (controller.signal.aborted) return { canceled: true }
+        const safariSources = fresh.filter((item) => item.engine === 'safari')
+        if (safariSources.length === 1) {
+          source = safariSources[0]
+        } else if (safariSources.length > 1) {
+          return { needsProfileChoice: true }
+        } else {
+          return {
+            ...cookieImports.store({ format: 'live', entries: 0, cookies: [], origins: [], skipped: [], warnings: [], info: {} }, { kind: 'safari', label: 'Safari', id: 'safari:Default' }),
+            restarted: false,
+            method: 'safari-binarycookies',
+          }
+        }
+      }
       if (!source) throw new Error('DS Bot: an unknown browser profile')
       let outcome
       try {
         outcome = await importFromBrowser(source, { close: close === true, signal: controller.signal })
       } catch (error) {
         if (error?.code === 'import-cancelled' || controller.signal.aborted) return { canceled: true }
-        if (['app-bound', 'keychain-denied', 'devtools-denied', 'devtools-timeout', 'devtools-wrong-profile'].includes(error?.code)) {
+        if (['app-bound', 'browser-locked', 'keychain-denied', 'devtools-denied', 'devtools-timeout', 'devtools-wrong-profile', 'safari-corrupt'].includes(error?.code)) {
           return { error: error.code }
         }
         throw error
       }
       if (controller.signal.aborted) return { canceled: true }
+      if (outcome.needsFullDiskAccess) {
+        return {
+          needsFullDiskAccess: true,
+          sourceId: source.id,
+          browserName: outcome.browserName ?? source.name,
+          label: source.label,
+          kind: source.kind,
+        }
+      }
       if (outcome.needsRemoteDebugging) {
         return {
           needsRemoteDebugging: true,
@@ -1025,20 +1450,23 @@ function handleIpc() {
       if (activeLiveImports.get(reqKey) === controller) activeLiveImports.delete(reqKey)
     }
   })
-  ipcMain.handle(IPC.browserImportApply, async (event, key, id, options) => {
+  ipcMain.handle(IPC.browserImportApply, async (event, keyOrKeys, id, options) => {
     assertWindow(event)
-    if (typeof key !== 'string' || !key.startsWith('bot:')) throw new Error('DS Bot: a Bot storage key is required')
-    const pending = cookieImports.take(typeof id === 'string' ? id : '')
-    if (!pending) throw new Error('DS Bot: this import is no longer pending')
-    const sites = Array.isArray(options?.sites) ? options.sites.map(String) : undefined
-    const persistSession = options?.persistSession === true
-    const partition = partitionOf(key)
-    const storage = session.fromPartition(partition)
-    const report = await applyCookies(storage, pending.cookies, { sites, persistSession })
-    const storageReport = (pending.origins ?? []).length > 0
-      ? await seedOriginsInPartition(BrowserWindow, partition, pending.origins, { sites })
-      : { originsStored: 0, entriesStored: 0, failedOrigins: [] }
-    return { ...report, ...storageReport }
+    return applyImportToTargets({
+      keyOrKeys,
+      id,
+      options,
+      store: cookieImports,
+      applyOne: async (key, pending, { sites, persistSession }) => {
+        const partition = partitionOf(key)
+        const storage = session.fromPartition(partition)
+        const report = await applyCookies(storage, pending.cookies, { sites, persistSession })
+        const storageReport = (pending.origins ?? []).length > 0
+          ? await seedOriginsInPartition(BrowserWindow, partition, pending.origins, { sites })
+          : { originsStored: 0, entriesStored: 0, failedOrigins: [] }
+        return { ...report, ...storageReport }
+      },
+    })
   })
   ipcMain.handle(IPC.browserImportCancel, (event, id) => {
     assertWindow(event)
@@ -1077,11 +1505,201 @@ function handleIpc() {
       void electronShell.openExternal(state.page)
     }
   })
+  ipcMain.handle(IPC.appUpdateDownload, (event) => {
+    assertWindow(event)
+    updates?.download?.()
+  })
+  ipcMain.handle(IPC.appUpdateAuto, (event, enabled) => {
+    assertWindow(event)
+    if (typeof enabled !== 'boolean') throw new Error('DS Bot: autoUpdate must be a boolean')
+    if (updates === undefined) return null
+    writeAutoUpdate(updatePrefsFile(), enabled)
+    if (!enabled) {
+      restartPrompt.clear()
+      downloadPrompt.clear()
+    }
+    return updates.setAutoUpdate(enabled)
+  })
+  ipcMain.handle(IPC.proxyGet, (event) => {
+    assertWindow(event)
+    return currentProxyPrefs()
+  })
+  ipcMain.handle(IPC.proxySet, async (event, next) => {
+    assertWindow(event)
+    const saved = writeProxyPrefs(proxyPrefsFile(), next)
+    proxyPrefs = saved
+    await applyProxyToAllSessions()
+    return saved
+  })
   // The plugin keeps the team workspace; the app remembers it for its own checks.
   ipcMain.on(IPC.teamWorkspace, (event, path) => {
     if (fixed || !fromWindow(event) || typeof path !== 'string' || !isAbsolute(path)) return
     places = { ...places, workspace: path }
     saveLocations(places)
+  })
+  // "Open in app", FileTree drag-out, and preview image copy / save-as.
+  const openInAppStore = new OpenInAppStore(join(app.getPath('userData'), 'open-in-app-defaults.json'))
+  let nextWorkspaceResolveId = 0
+  const normalizeWorkspaceTargetRequest = (target, dirPath) => {
+    if (target !== null && typeof target === 'object') {
+      return {
+        sessionId: typeof target.sessionId === 'string' ? target.sessionId : '',
+        botId: typeof target.botId === 'string' ? target.botId : '',
+        path: typeof target.path === 'string' ? target.path : '',
+        dirPath: typeof target.dirPath === 'string' ? target.dirPath : (typeof dirPath === 'string' ? dirPath : ''),
+        expectedRoot: typeof target.expectedRoot === 'string' ? target.expectedRoot : '',
+      }
+    }
+    return {
+      sessionId: '',
+      botId: '',
+      path: typeof target === 'string' ? target : '',
+      dirPath: typeof dirPath === 'string' ? dirPath : '',
+      expectedRoot: '',
+    }
+  }
+  const assertNotUserData = (candidate, { isDirectory = true } = {}) => {
+    if (typeof candidate !== 'string' || !candidate) return
+    const rawUserData = app.getPath('userData')
+    if (!rawUserData) return
+    let realUserData
+    try { realUserData = realpathSync(resolve(rawUserData)) } catch { realUserData = resolve(rawUserData) }
+    if (withinRoot(candidate, realUserData)) {
+      throw new Error('Path is inside protected data')
+    }
+    if (isDirectory && withinRoot(realUserData, candidate)) {
+      throw new Error('Path is inside protected data')
+    }
+  }
+  // Delegate workspace containment and realpath resolution exclusively to the Host over the
+  // private parent-child Node IPC pipe so renderer-reported `places.workspace` is never trusted.
+  const resolveHostWorkspaceTarget = (payload, { allowAncestorDir = false } = {}) => new Promise((resolveReq, rejectReq) => {
+    const activeHost = host
+    if (!activeHost) {
+      rejectReq(new Error('Host is not ready'))
+      return
+    }
+    const id = `ws-resolve-${Date.now()}-${++nextWorkspaceResolveId}`
+    let settled = false
+    const cleanup = () => {
+      clearTimeout(timer)
+      off?.()
+    }
+    const off = activeHost.onMessage((message) => {
+      if (settled || message?.type !== 'ds-bot:workspace-resolve-target-response' || message.id !== id) return
+      settled = true
+      cleanup()
+      if (message.error) {
+        rejectReq(Object.assign(new Error(String(message.error.message || 'Path is outside the active workspace')), { code: message.error.code }))
+        return
+      }
+      const res = message.result
+      if (!res || typeof res.target !== 'string' || !isAbsolute(res.target) || typeof res.dir !== 'string' || !isAbsolute(res.dir)) {
+        rejectReq(new Error('Path is outside the active workspace'))
+        return
+      }
+      try {
+        // Ancestor-enclosing check applies only to directory targets that will actually be opened/dragged:
+        // when the workspace is `$HOME` (an ancestor of `userData`), files outside `userData` remain allowed.
+        assertNotUserData(res.target, { isDirectory: !allowAncestorDir && res.isDirectory !== false })
+        assertNotUserData(res.dir, { isDirectory: false })
+      } catch (err) {
+        rejectReq(err)
+        return
+      }
+      resolveReq(res)
+    })
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      cleanup()
+      rejectReq(new Error('Timed out resolving workspace target'))
+    }, 5_000)
+    timer.unref?.()
+    try {
+      activeHost.send({ type: 'ds-bot:workspace-resolve-target', id, ...payload })
+    } catch (err) {
+      if (!settled) {
+        settled = true
+        cleanup()
+        rejectReq(err)
+      }
+    }
+  })
+  const MAX_IMAGE_IPC_BYTES = 16 * 1024 * 1024
+  const decodeImageBase64 = (raw) => {
+    if (typeof raw !== 'string' || raw === '') return null
+    const maxLen = Math.ceil(MAX_IMAGE_IPC_BYTES / 3) * 4 + 4
+    if (raw.length > maxLen) return null
+    const buf = Buffer.from(raw, 'base64')
+    if (buf.length === 0 || buf.length > MAX_IMAGE_IPC_BYTES) return null
+    return buf
+  }
+  ipcMain.handle(IPC.openInAppList, async (event, target) => {
+    assertWindow(event)
+    const detected = detectInstalledApps()
+    const req = normalizeWorkspaceTargetRequest(target)
+    let safeDir = null
+    if (req.sessionId || req.path) {
+      try {
+        const resolved = await resolveHostWorkspaceTarget(req, { allowAncestorDir: true })
+        safeDir = resolved.dir
+      } catch {
+        safeDir = null
+      }
+    }
+    const defaultId = safeDir ? openInAppStore.getDefault(safeDir) : null
+    const validDefault = detected.some(entry => entry.id === defaultId) ? defaultId : (detected[0]?.id ?? null)
+    return {
+      apps: detected.map(({ id, name, category }) => ({ id, name, category })),
+      defaultId: validDefault,
+    }
+  })
+  ipcMain.handle(IPC.openInAppOpen, async (event, appId, target, dirPath) => {
+    assertWindow(event)
+    const req = normalizeWorkspaceTargetRequest(target, dirPath)
+    if (typeof appId !== 'string' || !appId || (!req.path && !req.sessionId)) {
+      throw new Error('Invalid app or target path')
+    }
+    const resolved = await resolveHostWorkspaceTarget(req)
+    const detected = detectInstalledApps()
+    const chosen = detected.find(entry => entry.id === appId)
+    if (!chosen) throw new Error(`App is not installed: ${appId}`)
+    await openInExternalApp(chosen, resolved.target, { isDirectory: resolved.isDirectory })
+    if (resolved.dir) openInAppStore.setDefault(resolved.dir, chosen.id)
+    return { ok: true, defaultId: chosen.id }
+  })
+  ipcMain.on(IPC.startDrag, (event, target) => {
+    if (!fromWindow(event)) return
+    const req = normalizeWorkspaceTargetRequest(target)
+    if (!req.path && !req.sessionId) return
+    void resolveHostWorkspaceTarget(req).then((resolved) => {
+      if (event.sender.isDestroyed()) return
+      const icon = nativeImage.createFromPath(iconFile).resize({ width: 24, height: 24 })
+      event.sender.startDrag({ file: resolved.target, icon })
+    }).catch(() => {})
+  })
+  ipcMain.handle(IPC.copyImage, async (event, base64) => {
+    assertWindow(event)
+    const buf = decodeImageBase64(base64)
+    if (!buf) return { ok: false, error: 'invalid-image' }
+    const img = nativeImage.createFromBuffer(buf)
+    if (img.isEmpty()) return { ok: false, error: 'unsupported-image' }
+    if (typeof clipboard.writeImage === 'function') {
+      clipboard.writeImage(img)
+      return { ok: true }
+    }
+    return { ok: false, error: 'unsupported-clipboard' }
+  })
+  ipcMain.handle(IPC.saveImage, async (event, base64, name) => {
+    assertWindow(event)
+    const buf = decodeImageBase64(base64)
+    if (!buf) return { ok: false, error: 'invalid-image' }
+    const safeName = basename(String(name || 'image.png')).replace(/[\x00-\x1f\x7f]/g, '').trim() || 'image.png'
+    const picked = await askPicker(mainWindow, { mode: 'save', title: tx('dialog.saveAs'), start: knownFolder('downloads'), name: safeName })
+    if (picked === undefined) return { ok: false, canceled: true }
+    await writeFile(picked, buf)
+    return { ok: true, path: picked }
   })
   if (process.platform === 'win32') {
     // Windows ignores the alpha of the caption buttons' color, so they take the opaque color
@@ -1259,7 +1877,7 @@ async function runMove(to, workspace) {
     const reason = moveReason(to, workspace)
     if (reason !== undefined) {
       await askCard({ ...stay, why: 'place', place: reason, path: to }, { signal })
-      if (!signal.aborted) app.relaunch()
+      if (!signal.aborted) { relaunching = true; app.relaunch() }
       return
     }
     // Another DSH on the same data would go on writing while the copy is made.
@@ -1268,7 +1886,7 @@ async function runMove(to, workspace) {
       const answer = await askCard({ ...stay, why: 'inUse' }, { signal, settle: until(() => !teamInUse(from), free.signal) })
       free.abort()
       if (answer !== 'settled') {
-        if (!signal.aborted) app.relaunch()
+        if (!signal.aborted) { relaunching = true; app.relaunch() }
         return
       }
       startWindow.card(undefined)
@@ -1298,6 +1916,7 @@ async function runMove(to, workspace) {
         setProgress(-1)
       }
     }
+    relaunching = true
     app.relaunch()
   })()
   await copying
@@ -1305,15 +1924,38 @@ async function runMove(to, workspace) {
   app.quit()
 }
 
-// Windows and a Linux AppImage update themselves; macOS and a Linux deb ask to download the new
-// version. Throwaway runs check only a given feed and never ask.
+const updatePrefsFile = () => join(app.getPath('userData'), 'update-prefs.json')
+
+// Windows, writable macOS .app bundles and Linux AppImages update themselves; read-only or
+// translocated macOS installs and Linux debs ask to download the new version. Throwaway runs
+// check only a given feed and never ask.
 function startUpdates() {
   const feed = process.env.DS_BOT_UPDATE_URL || undefined
   const throwaway = Boolean(process.env.DS_BOT_HOME)
   if (!app.isPackaged || (throwaway && feed === undefined)) return undefined
+  const autoUpdate = readAutoUpdate(updatePrefsFile())
   if (process.platform === 'darwin') {
+    const bundle = resolveMacAppBundle(process.execPath)
+    if (bundle.eligible) {
+      const macUpdater = createMacUpdater({
+        current: app.getVersion(),
+        arch: process.arch,
+        appPath: bundle.appPath,
+        stagingRoot: join(app.getPath('userData'), 'mac-updates'),
+        logFile: join(app.getPath('userData'), 'logs', 'mac-updater.log'),
+        fetch: routedFetch,
+        quit: () => { app.quit() },
+        onWillQuit: (fn) => { app.once('will-quit', fn) },
+        shouldInstallOnQuit: () => !relaunching && !shell.isSessionEnding(),
+      })
+      return watchUpdates({
+        updater: macUpdater, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
+        beforeInstall: () => { shell.beginQuit(); return stopHost() },
+      })
+    }
+    console.log(`DS Bot: macOS in-place update unavailable (${bundle.reason}); falling back to release page`)
     return watchReleases({
-      current: app.getVersion(), arch: process.arch, feed, ask: throwaway ? undefined : (version) => downloadPrompt.prompt(version), open: url => electronShell.openExternal(url),
+      current: app.getVersion(), arch: process.arch, feed, fetch: routedFetch, autoUpdate, ask: throwaway ? undefined : (version, info) => downloadPrompt.prompt(version, info), open: url => electronShell.openExternal(url),
     })
   }
   // electron-updater's Linux updater works only from inside an AppImage (APPIMAGE is set there);
@@ -1322,15 +1964,22 @@ function startUpdates() {
   if (process.platform === 'linux' && process.env.APPIMAGE === undefined) {
     const debArch = { x64: 'amd64', arm64: 'arm64' }[process.arch] ?? process.arch
     return watchReleases({
-      current: app.getVersion(), arch: process.arch, feed, ask: throwaway ? undefined : (version) => downloadPrompt.prompt(version), open: url => electronShell.openExternal(url),
+      current: app.getVersion(), arch: process.arch, feed, fetch: routedFetch, autoUpdate, ask: throwaway ? undefined : (version, info) => downloadPrompt.prompt(version, info), open: url => electronShell.openExternal(url),
       asset: version => `DS-Bot-${version}-linux-${debArch}.deb`,
     })
   }
   if (process.platform === 'win32' || process.platform === 'linux') {
+    if (!updaterLoginBound && typeof electronUpdater?.autoUpdater?.on === 'function') {
+      updaterLoginBound = true
+      electronUpdater.autoUpdater.on('login', (authInfo, callback) => {
+        const creds = resolveProxyLogin(undefined, authInfo)
+        if (creds) callback(creds.username, creds.password)
+      })
+    }
     // The update ends the app: the window closes for good, and the Host stops before the
     // installer replaces its files.
     return watchUpdates({
-      updater: electronUpdater.autoUpdater, feed, ask: throwaway ? undefined : (version) => restartPrompt.prompt(version),
+      updater: electronUpdater.autoUpdater, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
       beforeInstall: () => { shell.beginQuit(); return stopHost() },
     })
   }
@@ -1347,16 +1996,21 @@ function windowShown() {
 // question on it would go with it. After a failed start, fail() takes the update over.
 const afterHandoff = async () => { await startWindow.teamShown; return !failed }
 
-// An update question that the page cannot show counts as 「以后再说」: the update installs at the
-// next quit, and the About row still offers it.
-async function askRestartNow(version) {
-  if (failed || !await afterHandoff()) return false
-  return await askInWindow({ message: tx('dialog.update.ready', { version }), detail: tx('dialog.update.readyDetail'), buttons: [{ label: tx('btn.restart'), primary: true }, { label: tx('btn.notNowRestart') }], cancel: 1 }) === 0
+function updateDetail(base, info) {
+  const notes = typeof info?.notes === 'string' ? info.notes.trim() : ''
+  return notes ? `${base}\n\n${notes}` : base
 }
 
-async function askDownloadNow(version) {
-  if (failed || !await afterHandoff()) return false
-  return await askInWindow({ message: tx('dialog.update.available', { version }), detail: tx('dialog.update.availableDetail'), buttons: [{ label: tx('btn.download'), primary: true }, { label: tx('btn.notNowDownload') }], cancel: 1 }) === 0
+// An update question that the page cannot show counts as 「以后再说」: the update installs at the
+// next quit, and the About row still offers it.
+async function askRestartNow(version, info) {
+  if (failed || updates?.state()?.autoUpdate === false || !await afterHandoff() || updates?.state()?.autoUpdate === false) return false
+  return await askInWindow({ message: tx('dialog.update.ready', { version }), detail: updateDetail(tx('dialog.update.readyDetail'), info), buttons: [{ label: tx('btn.restart'), primary: true }, { label: tx('btn.notNowRestart') }], cancel: 1 }) === 0
+}
+
+async function askDownloadNow(version, info) {
+  if (failed || updates?.state()?.autoUpdate === false || !await afterHandoff() || updates?.state()?.autoUpdate === false) return false
+  return await askInWindow({ message: tx('dialog.update.available', { version }), detail: updateDetail(tx('dialog.update.availableDetail'), info), buttons: [{ label: tx('btn.download'), primary: true }, { label: tx('btn.notNowDownload') }], cancel: 1 }) === 0
 }
 
 // The cards that the team window shows, by id, until they have their answer.
@@ -1468,13 +2122,18 @@ async function flushDeferredUpdate() {
 
 // Hidden, on the rect the start window grows into; the start window shows it at the hand-off.
 function createWindow() {
+  const rebuilt = startWindow.revealed
+  const savedBounds = savedMainBounds({ refresh: rebuilt })
   const dark = nativeTheme.shouldUseDarkColors
   const frameless = !macTitlebar && framelessOn(process.platform)
   const sidebarFill = () => (nativeTheme.shouldUseDarkColors ? '#1b1b1c' : '#f9fafb')
+  const initialBounds = savedBounds
+    ? { x: savedBounds.x, y: savedBounds.y, width: savedBounds.width, height: savedBounds.height }
+    : startWindow.mainBounds()
   const win = new BrowserWindow({
     // The window never squeezes the chat: RAIL_WIDTH + MIN_CHAT from ds-bot's
     // src/client/frame-layout.js is the avatar rail plus the smallest chat column.
-    ...startWindow.mainBounds(), minWidth: macTitlebar ? 516 : 508, minHeight: 480,
+    ...initialBounds, minWidth: macTitlebar ? 516 : 508, minHeight: 480,
     title: 'DS Bot', show: false, icon: windowIcon,
     backgroundColor: material ? '#00000000' : dark ? '#1b1b1c' : '#ffffff',
     // Frameless as in DSH Desktop: the window controls overlay the page's band. On Windows the
@@ -1488,13 +2147,33 @@ function createWindow() {
   })
   if (material === 'vibrancy') keepVibrancy(win, sidebarFill)
   mainWindow = win
-  startWindow.placeMain(win)
+  mainReady = false
+  if (!rebuilt) startWindow.placeMain(win)
+  else win.setBounds(initialBounds)
+  let rebuiltReady = !(rebuilt && savedBounds?.maximized === true)
+  const boundsWatcher = watchWindowBounds(win, {
+    file: windowBoundsFile,
+    initial: savedBounds,
+    ready: () => (rebuilt ? rebuiltReady : startWindow.boundsReady),
+    onSave: (next) => { cachedSavedBounds = next },
+  })
+  const flushBounds = () => { boundsWatcher.flush() }
+  app.on('before-quit', flushBounds)
+  if (rebuilt && savedBounds?.maximized === true) {
+    deferMaximizeOnShow(win, () => { rebuiltReady = true })
+  }
   // No ready-to-show here: the first window shows at the hand-off (start-window.mjs), a window
   // built anew when the shell opens it.
-  win.on('page-title-updated', (event) => { event.preventDefault() })
+  win.on('page-title-updated', (event, title) => {
+    if (!isAllowedWindowTitle(title)) event.preventDefault()
+  })
   win.on('closed', () => {
+    clearPendingMenuActions(win)
+    app.off('before-quit', flushBounds)
+    boundsWatcher.dispose()
     if (mainWindow !== win) return
     mainWindow = undefined
+    mainReady = false
     // The Bot browsers' tabs belonged to this window; they wait for the next one.
     botViews.release()
   })
@@ -1505,6 +2184,22 @@ function createWindow() {
   // The tabs that outlived the last window join this one.
   botViews.attach(win)
   const contents = win.webContents
+  attachContextMenu(win, {
+    Menu,
+    clipboard,
+    openExternal: url => electronShell.openExternal(url),
+    getLang: () => langOf(preferredSystemLanguage() || app.getLocale()),
+    isPackaged: app.isPackaged,
+  })
+  contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (mainWindow === win && isMainFrame && !isInPlace) {
+      mainReady = false
+      clearPendingMenuActions(win)
+    }
+  })
+  contents.on('render-process-gone', () => {
+    clearPendingMenuActions(win)
+  })
   // The session is the same for every window of the app, so the handler is bound once.
   if (!downloadsBound) {
     downloadsBound = true
@@ -1515,6 +2210,13 @@ function createWindow() {
       getPath: name => app.getPath(name),
     }))
   }
+  const sendSystemLanguage = () => {
+    if (win !== mainWindow || win.isDestroyed() || contents.isDestroyed()) return
+    const tag = preferredSystemLanguage()
+    if (tag) contents.send(IPC.systemLanguage, tag)
+  }
+  win.on('focus', sendSystemLanguage)
+  contents.on('did-finish-load', sendSystemLanguage)
   if (frameless || macTitlebar) {
     // Fullscreen hides the window controls, and the page drops its band meanwhile. A reload
     // registers the page's listener again, so the state goes out after every load too.
@@ -1541,14 +2243,27 @@ function createWindow() {
     return { action: 'deny' }
   })
   contents.on('did-create-window', (child) => {
+    const destroyChild = () => { if (!child.isDestroyed()) child.destroy() }
+    const timer = setTimeout(destroyChild, 30_000)
+    timer.unref?.()
+    const cleanup = () => {
+      clearTimeout(timer)
+      win.off?.('closed', destroyChild)
+    }
+    child.once('closed', cleanup)
+    win.once('closed', destroyChild)
     const away = (event, url) => {
       if (url === 'about:blank') return
       event.preventDefault()
       openOutside(url)
-      child.destroy()
+      destroyChild()
     }
     child.webContents.on('will-navigate', away)
     child.webContents.on('will-redirect', away)
+  })
+  contents.on('will-frame-navigate', (details) => {
+    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin, details.frame)) return
+    details.preventDefault()
   })
   contents.on('will-navigate', (event, url) => {
     if (url.startsWith(`${origin}/`)) return
@@ -1568,10 +2283,19 @@ function createWindow() {
       if (input.type === 'keyDown' && (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i'))) contents.toggleDevTools()
     })
   }
+  // Hidden or minimized windows pause Bot browser views so off-screen pages stay silent and idle.
+  win.on('hide', () => { clearPendingMenuActions(win); botViews?.setWindowHidden(true) })
+  win.on('minimize', () => { botViews?.setWindowHidden(true) })
   // The window that is shown again asks for the update that waited for it. A window that was
   // minimized asks for it when it comes back.
-  win.on('show', () => { void flushDeferredUpdate().catch((error) => { console.error(error) }) })
-  win.on('restore', () => { void flushDeferredUpdate().catch((error) => { console.error(error) }) })
+  win.on('show', () => {
+    botViews?.setWindowHidden(false)
+    void flushDeferredUpdate().catch((error) => { console.error(error) })
+  })
+  win.on('restore', () => {
+    botViews?.setWindowHidden(false)
+    void flushDeferredUpdate().catch((error) => { console.error(error) })
+  })
   return win
 }
 
@@ -1619,6 +2343,40 @@ async function hostCookie() {
   }
 }
 
+function deliverToMain(channel, arg) {
+  if (mainWindow && !mainWindow.isDestroyed() && mainReady && !mainWindow.webContents.isLoading()) {
+    if (arg === undefined) mainWindow.webContents.send(channel)
+    else mainWindow.webContents.send(channel, arg)
+    return
+  }
+  pendingTrayAction = { channel, arg }
+}
+
+function flushPendingTrayAction() {
+  if (pendingTrayAction === undefined || !mainWindow || mainWindow.isDestroyed()) return
+  const action = pendingTrayAction
+  pendingTrayAction = undefined
+  if (action.arg === undefined) mainWindow.webContents.send(action.channel)
+  else mainWindow.webContents.send(action.channel, action.arg)
+}
+
+function trayBotIcon(dataUrl) {
+  if (typeof dataUrl !== 'string' || !/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(dataUrl) || dataUrl.length > 16384) return undefined
+  const decoded = nativeImage.createFromDataURL(dataUrl)
+  if (decoded.isEmpty()) return undefined
+  const size = decoded.getSize()
+  if (size.width <= 0 || size.height <= 0) return undefined
+  const dip = process.platform === 'darwin' ? 18 : 16
+  const icon = nativeImage.createEmpty()
+  const lo = size.width === dip && size.height === dip ? decoded : decoded.resize({ width: dip, height: dip })
+  icon.addRepresentation({ scaleFactor: 1, width: dip, height: dip, buffer: lo.toPNG() })
+  if (size.width >= dip * 2 && size.height >= dip * 2) {
+    const hi = size.width === dip * 2 && size.height === dip * 2 ? decoded : decoded.resize({ width: dip * 2, height: dip * 2 })
+    icon.addRepresentation({ scaleFactor: 2, width: dip * 2, height: dip * 2, buffer: hi.toPNG() })
+  }
+  return icon
+}
+
 // The mark of the tray: the file of this platform, and on macOS the template that follows the
 // colour of the menu bar.
 function trayImage() {
@@ -1636,26 +2394,111 @@ function trayImage() {
   return image
 }
 
+function clearPendingMenuActions(target) {
+  for (const map of [pendingCloseActions, pendingReloadActions]) {
+    for (const [id, entry] of [...map.entries()]) {
+      if (target !== undefined && entry.target !== target) continue
+      clearTimeout(entry.timer)
+      map.delete(id)
+    }
+  }
+}
+
+function settleMenuAction(map, payload) {
+  const id = Number.isSafeInteger(payload?.id) ? payload.id : 0
+  if (id <= 0) return
+  const entry = map.get(id)
+  if (!entry) return
+  map.delete(id)
+  clearTimeout(entry.timer)
+  if (payload?.handled === true) return
+  if (entry.target === mainWindow && !entry.target.isDestroyed()) entry.fallback(entry.target)
+}
+
+function dispatchMenuAction(channel, map, focusedWindow, fallback) {
+  const target = focusedWindow ?? BrowserWindow.getFocusedWindow?.()
+  if (!target || target.isDestroyed()) return
+  if (target !== mainWindow) { fallback(target); return }
+  if (!mainReady || target.webContents.isDestroyed() || target.webContents.isLoading?.()) {
+    fallback(target)
+    return
+  }
+  const id = (menuActionSeq += 1)
+  const fromBrowserView = botViews?.hasFocusedView?.() === true
+  const timer = setTimeout(() => {
+    const entry = map.get(id)
+    if (!entry) return
+    map.delete(id)
+    if (entry.target === mainWindow && !entry.target.isDestroyed()) entry.fallback(entry.target)
+  }, MENU_ACTION_TIMEOUT_MS)
+  timer.unref?.()
+  map.set(id, { timer, target, fallback })
+  target.webContents.send(channel, { id, fromBrowserView })
+}
+
+function handleMenuClose(focusedWindow) {
+  dispatchMenuAction(IPC.closeActive, pendingCloseActions, focusedWindow, (win) => {
+    if (!win.isDestroyed()) win.close()
+  })
+}
+
+function handleMenuReload(focusedWindow) {
+  dispatchMenuAction(IPC.reloadActive, pendingReloadActions, focusedWindow, (win) => {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.reload()
+  })
+}
+
 function setMenu() {
   if (process.platform !== 'darwin') { Menu.setApplicationMenu(null); return }
-  const t = shellText()
-  const items = [
-    { role: 'about' },
-    { type: 'separator' },
-    { role: 'services' },
-    { type: 'separator' },
-    { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
-    { type: 'separator' },
-    { label: t.quit, accelerator: 'Command+Q', click: () => { shell.quit() } },
-  ]
+  const text = shellText()
   Menu.setApplicationMenu(Menu.buildFromTemplate([
-    { label: app.name, submenu: items },
-    { role: 'fileMenu' }, { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' },
+    {
+      label: app.name,
+      submenu: [
+        { role: 'about' },
+        { type: 'separator' },
+        { role: 'services' },
+        { type: 'separator' },
+        { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    },
+    {
+      role: 'fileMenu',
+      submenu: [
+        {
+          label: text.menuClose ?? 'Close',
+          accelerator: 'CommandOrControl+W',
+          click: (_item, focusedWindow) => { handleMenuClose(focusedWindow) },
+        },
+      ],
+    },
+    { role: 'editMenu' },
+    {
+      role: 'viewMenu',
+      submenu: [
+        {
+          label: text.menuReload ?? 'Reload',
+          accelerator: 'CommandOrControl+R',
+          click: (_item, focusedWindow) => { handleMenuReload(focusedWindow) },
+        },
+        { role: 'forceReload' },
+        { role: 'toggleDevTools' },
+        { type: 'separator' },
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'togglefullscreen' },
+      ],
+    },
+    { role: 'windowMenu' },
   ]))
 }
 
-// The tray's and the menu's copy, in the app's language. On Windows the locale is known only once
-// the app is ready.
+// The tray's copy, in the app's language. On Windows the locale is known only once the app is
+// ready.
 function shellText() {
   return SHELL_TEXT[langOf(app.getLocale())]
 }
@@ -1678,8 +2521,10 @@ function openOutside(url) {
 // from starting: the page's update banner offers it.
 async function fail(error) {
   console.error(error)
+  logs?.flush()
   if (failed || stopping) return
   failed = true
+  forgetHost()
   const mine = attempt
   startWindow.fail(error, startKind())
   // The failure page takes the place of a card that waited.
@@ -1691,8 +2536,9 @@ async function fail(error) {
 // version that cannot install itself (macOS, a Linux deb); one that can is downloading already,
 // and installs once it is downloaded, unless the user has tried again meanwhile.
 async function offerUpdate(mine) {
+  if (updates?.state()?.autoUpdate === false) return
   const found = await Promise.race([updates?.latest() ?? null, sleep(UPDATE_CHECK_WAIT_MS).then(() => null)])
-  const still = () => failed && mine === attempt
+  const still = () => failed && mine === attempt && updates?.state()?.autoUpdate !== false
   offered = found ?? undefined
   if (!found || !still()) return
   const { version } = found

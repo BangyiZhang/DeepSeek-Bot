@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from 'react'
 
 const scopes = []
 const controls = 'button,input,textarea,select,a[href],[tabindex],[contenteditable="true"]'
-const available = node => node.tabIndex >= 0 && !node.matches(':disabled,[aria-disabled="true"]') && !node.closest('[hidden],[inert],[data-leaving="true"]') && node.getClientRects().length > 0
+const available = node => node.tabIndex >= 0 && !node.matches(':disabled,[aria-disabled="true"]') && !node.closest('[hidden],[inert],[data-leaving="true"]') && (typeof node.getClientRects !== 'function' || node.getClientRects().length > 0)
 
 // Portaled menus participate in the same stack as dialogs, so the parent dialog
 // does not take focus back while a model or folder menu is open.
@@ -67,6 +67,7 @@ export function attachFocusScope(node, { modal = false, menu = false, close, pre
     // An action can open another dialog or focus the composer before this layer
     // exits. Restore only if focus still belongs to the closing layer.
     const restore = () => {
+      if (typeof document === 'undefined' || !document) return
       if (!node.contains(document.activeElement) && document.activeElement !== document.body) return
       const parent = scopes.at(-1)?.node
       const fallback = parent ? [...parent.querySelectorAll(controls)].find(available) : document.querySelector('[contenteditable="true"][role="textbox"]')

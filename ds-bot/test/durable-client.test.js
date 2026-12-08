@@ -6,12 +6,12 @@ import { build } from 'esbuild'
 
 const bundle = await build({
   entryPoints: [fileURLToPath(new URL('../src/client/durable-tasks.js', import.meta.url))],
-  bundle: true, format: 'cjs', platform: 'node', write: false, external: ['react'],
+  bundle: true, format: 'cjs', platform: 'node', write: false, external: ['react', 'react-dom'],
 })
 const module = { exports: {} }
 runInNewContext(bundle.outputFiles[0].text, {
   module, exports: module.exports,
-  require: name => { if (name === 'react') return {}; throw new Error(`Unexpected dependency ${name}`) },
+  require: name => { if (name === 'react' || name === 'react-dom') return {}; throw new Error(`Unexpected dependency ${name}`) },
 })
 const { durableTaskSummary } = module.exports
 

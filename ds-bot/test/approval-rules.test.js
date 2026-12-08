@@ -75,6 +75,7 @@ async function host(t, { prefs = {}, folder } = {}) {
     groupOwners: new Map(),
     chatOwners: new Map([['chat', 'chief']]),
     botOf: id => (id === 'chief' ? bot : undefined),
+    roomOf: () => undefined,
     callArgs: (_session, callId) => args.get(callId) ?? {},
     sessionFolder: () => folder ?? root,
     realBeyond,
@@ -130,7 +131,7 @@ test('no rule opens DSH\'s or the team\'s data', async (t) => {
   const { rt, ask, data } = await host(t)
   void ask('c1', { file_path: join(data, 'skills', 'x', 'SKILL.md') })
   const [approval] = rt.approvalsView()
-  await assert.rejects(rt.allowAlways(approval.id), /cannot be allowed always/)
+  await assert.rejects(rt.allowAlways(approval.id), /not available for this request/)
   assert.equal(rt.approvalsView().length, 1, 'the request still waits for allow or reject')
 })
 

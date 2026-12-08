@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { cleanPreview, handoffTitleOf, relayReplyText, roundEventText, settledQuestionPicks, stripLongNote } from '../screens/chat/settled.ts'
 import { setLang, weekdayShort } from '../ui/i18n.ts'
-import { workPhrase } from '../ui/phrases.ts'
+import { roomTitle, workPhrase } from '../ui/phrases.ts'
 
 test('settledQuestionPicks preserves option letters and custom slot from host answer item', () => {
   // Exact shape emitted by ds-bot/src/host/parts.js displayItems for kind: 'answer' (ask_user)
@@ -42,6 +42,19 @@ test('handoffTitleOf decodes host browser_handoff answer reasons in both languag
   setLang('system')
 })
 
+test('roomTitle localizes only the host-generated You prefix', () => {
+  const room = { name: 'You, Coder, You, Writer' }
+  setLang('zh')
+  assert.equal(roomTitle(room), '你, Coder, You, Writer')
+  assert.equal(roomTitle({ name: 'You', named: false }), '你')
+  assert.equal(roomTitle({ ...room, named: true }), room.name)
+  assert.equal(roomTitle({ name: 'You and Coder' }), 'You and Coder')
+
+  setLang('en')
+  assert.equal(roomTitle(room), room.name)
+  setLang('system')
+})
+
 test('workPhrase and weekdayShort localize tool activity and schedule weekdays', () => {
   setLang('zh')
   assert.equal(workPhrase({ tool: 'run_shell_command', target: 'npm test' }), '运行命令 · npm test')
@@ -66,9 +79,12 @@ test('stripLongNote preserves leading indentation and relayReplyText decodes arc
   assert.equal(roundEventText('Beacon', 'stopped'), '你停下了 Beacon 的工作')
   // Archived group-chat parts in ds-bot/src/host/parts.js emit { kind: 'relay', reply: { kind, ... } }
   assert.equal(relayReplyText({ kind: 'failed', name: 'Beacon', text: '额度用尽' }), 'Beacon 无法回答：额度用尽')
-  assert.equal(relayReplyText({ kind: 'admin-passed', name: 'Beacon' }), 'Beacon 没有回答，也没有叫谁；用 @名字 叫一个成员来回答')
+  assert.equal(relayReplyText({ kind: 'admin-passed', name: 'Beacon' }), 'Beacon 没有回答，也没有给其他成员分配任务。用户可以用 @名字 指定由哪位成员回答。')
   assert.equal(relayReplyText({ kind: 'paused', idle: true, name: 'Beacon', names: ['Coder'], count: 6 }), 'Beacon、Coder 来回 6 次没有进展，先停下了。你发言后继续')
   assert.equal(cleanPreview('[Browser handoff] verification — 完成 GitHub 两步验证\nAnswer: done'), '需要验证 · 完成 GitHub 两步验证')
   assert.equal(cleanPreview('[Answer to question card] 从哪里开始?\nAnswer: 读 AGENTS.md'), '读 AGENTS.md')
+
+  setLang('en')
+  assert.equal(roundEventText('Beacon', 'admin-passed'), 'Beacon did not answer or delegate to anyone. The user can address a member with @Name.')
   setLang('system')
 })

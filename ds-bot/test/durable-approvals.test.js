@@ -5,6 +5,7 @@ import { install } from '../src/host/approvals.js'
 test('a hidden durable worker approval is answered from its owning Bot, and cancellation settles it', async () => {
   let listener
   const rt = { ctx: { on: (_event, fn) => { listener = fn } }, groupOwners: new Map(), chatOwners: new Map(),
+    roomOf: () => undefined, botOf: () => undefined, warn() {},
     durableOwnerOf: id => id === 'worker' ? { botId: 'chief' } : undefined }
   install(rt)
   const request = { agent: { id: 'worker' }, toolName: 'bash', reason: 'Needs approval' }

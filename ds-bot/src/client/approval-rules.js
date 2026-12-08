@@ -4,6 +4,7 @@
 import { createElement as h, Fragment, useEffect, useState } from 'react'
 import { t } from './i18n.js'
 import { freePriority } from './surface.js'
+import { CardDock } from './ui/card.js'
 
 // Kept in step with src/host/approval-rules.js, which the client cannot import.
 export const APPROVAL_TIMEOUTS = [0, 5, 10, 30, 60]
@@ -88,7 +89,7 @@ export function ExpiredApprovalDock({ sessionId, useRoster, useWork }) {
   if (!bot) return null
   const last = expired.filter(entry => entry.botId === bot.id && entry.roomId === undefined).at(-1)
   if (!last) return null
-  return h('div', { className: 'bt-q-dock' },
+  return h(CardDock, { className: 'bt-ap-dock' },
     h('div', { className: 'bt-ap-strip bt-ap-expired', role: 'status' },
       h('div', { className: 'bt-ap-copy' }, t('No one answered the approval for {tool}, so it was rejected and {name} went on without it.', { tool: last.tool, name: bot.name }))))
 }
@@ -114,7 +115,8 @@ export const APPROVAL_RULES_CSS = `
 .bt-ap-copy{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .bt-ap-scope{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink)}
 .bt-ap-countdown{color:var(--bt-ink-3)}
-.bt-q-dock>.bt-ap-expired{margin:0 auto 8px;color:var(--bt-ink-3)}
+.bt-ap-dock{margin-bottom:8px}
+.bt-ap-dock>.bt-ap-expired{margin:0 auto;color:var(--bt-ink-3)}
 .bt-ap-rules{display:flex;flex-direction:column;gap:6px;margin-top:10px}
 .bt-ap-rules-title{font-size:12px;color:var(--bt-ink-3)}
 .bt-ap-rule{display:flex;align-items:center;gap:8px;font-size:12px}

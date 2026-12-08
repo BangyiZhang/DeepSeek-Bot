@@ -88,7 +88,7 @@ async function fixture(t, { text = 'Original first sentence. Selected second sen
   document.body.innerHTML = '<div id="root"></div>'
   const ui = createSource({ quote: null }), calls = [], insertions = []
   const inputActions = { captureInsertion: () => ({ end: true }), insertText: (text, at) => { insertions.push({ text, at }); document.querySelector('[role=textbox]').textContent += text } }
-  const actions = { ...teamActions({ ui }), openSession() {}, reportError() {} }
+  const actions = { ...teamActions({ ui }), openSession() {}, reportError() {}, speech: () => undefined }
   const quote = actions.quote
   actions.quote = (...args) => { calls.push(args); quote(...args) }
   const roster = { bots: [{ id: 'chief', name: 'Chief' }], byId: { chief: { name: 'Chief' } }, roomsById: {} }
@@ -97,7 +97,7 @@ async function fixture(t, { text = 'Original first sentence. Selected second sen
     return React.createElement(React.Fragment, null,
       React.createElement(Bubbles, { texts: [text], roster, selfId: 'chief', actions, sessionId: 'chief', useUi }),
       React.createElement(UserMessageCell, { node: { data: { content: [{ type: 'text', text: 'User message to quote.' }] } }, sessionId: 'chief', useRoster: pick => pick(roster), actions }),
-      React.createElement('div', { className: 'x_centerCol' }, React.createElement('div', { role: 'textbox', contentEditable: true, suppressContentEditableWarning: true }, 'Existing draft. '), React.createElement(ComposerVoice, { sessionId, inputActions, actions, useUi, useRoster: pick => pick({ ...roster, prefs: {} }) })),
+      React.createElement('div', { className: 'x_centerCol', 'data-bt-composer': '' }, React.createElement('div', { role: 'textbox', 'data-bt-composer-input': '', contentEditable: true, suppressContentEditableWarning: true }, 'Existing draft. '), React.createElement(ComposerVoice, { sessionId, inputActions, actions, useUi, useRoster: pick => pick({ ...roster, prefs: {} }) })),
       React.createElement(SelectionReply, { sessionId, disabled, actions }))
   }
   const root = createRoot(document.getElementById('root'))
