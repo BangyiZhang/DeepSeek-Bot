@@ -22,6 +22,18 @@ test('every package that the app runs on is a dependency, not only a peer', () =
   assert.deepEqual(peerOnly, [], `add these to "dependencies" in app/package.json: ${peerOnly.join(' ')}`)
 })
 
+// npm ci installs the plugin's dependencies from this lock, not from ds-bot/package.json. A lock
+// whose ds-bot entry misses one installs no copy, the tests still pass from ds-bot/node_modules,
+// and the packed app fails at run time (the durable tasks' packages, after the v0.4.7 merge).
+test('the lock installs every dependency the plugin declares', () => {
+  const lock = JSON.parse(readFileSync(new URL('../package-lock.json', import.meta.url), 'utf8'))
+  const plugin = JSON.parse(readFileSync(new URL('../../ds-bot/package.json', import.meta.url), 'utf8'))
+  assert.deepEqual(lock.packages['node_modules/ds-bot']?.dependencies, plugin.dependencies)
+  const missing = Object.keys(plugin.dependencies)
+    .filter(name => !lock.packages[`node_modules/ds-bot/node_modules/${name}`] && !lock.packages[`node_modules/${name}`])
+  assert.deepEqual(missing, [])
+})
+
 test('sharp native modules and versioned libvips libraries are unpacked together', () => {
   const config = parse(readFileSync(new URL('../electron-builder.yml', import.meta.url), 'utf8'))
   const root = resolve('app-fixture')
