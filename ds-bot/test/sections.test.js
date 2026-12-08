@@ -12,7 +12,7 @@ import { fakeContext } from './fake-ctx.js'
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { ContextMenu } from './src/client/context-menu.js'\nexport { TeamSidebar } from './src/client/sidebar.js'",
+    contents: "export { ContextMenu } from './src/client/context-menu.js'\nexport { SIDEBAR_CSS, TeamSidebar } from './src/client/sidebar.js'",
     resolveDir: PLUGIN,
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -40,7 +40,7 @@ runInNewContext(outputFiles[0].text, {
   window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
   document: { body: {}, documentElement: { hasAttribute: () => false }, addEventListener() {}, removeEventListener() {} },
 })
-const { ContextMenu, TeamSidebar } = mod.exports
+const { ContextMenu, SIDEBAR_CSS, TeamSidebar } = mod.exports
 
 function start(saved) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-sections-'))
@@ -140,6 +140,19 @@ test('sections can be created, renamed, colored, collapsed, reordered, and ungro
   assert.deepEqual(del.value.sections.map(s => s.id), [sec1.id])
   assert.equal(del.value.bots.find(b => b.id === 'writer').sectionId, undefined)
   assert.equal(del.value.bots.find(b => b.id === 'editor').sectionId, undefined)
+})
+
+test('a fold reply can include the matching section and roster revision', async (t) => {
+  const { call, stop } = start(baseTeam())
+  t.after(stop)
+  const { value: { id } } = await call('section-save', { name: 'Work' })
+  const first = (await call('section-save', { id, collapsed: true, withRevision: true })).value
+  const latest = (await call('section-save', { id, collapsed: false, withRevision: true })).value
+  const state = (await call('state', {})).value
+  assert.equal(first.section.collapsed, true)
+  assert.ok(first.revision < latest.revision)
+  assert.deepEqual(latest, { section: state.sections[0], revision: state.revision })
+  assert.equal(latest.section.collapsed, undefined)
 })
 
 test('a rejected section update leaves its name, color, and collapsed state unchanged', async (t) => {
@@ -328,4 +341,19 @@ test('section-add menu offers both creating a new Bot/group in the section and a
   assert.equal(bodyInert, true)
   assert.equal(writerRows, 1)
   assert.equal(writerInBody, true)
+})
+
+test('expanded section hover guide rail sits strictly inside the left gutter outside row pills', () => {
+  const bodyRule = SIDEBAR_CSS.match(/\.bt-sec-body-in\{([^}]*)\}/)?.[1] ?? ''
+  const railRule = SIDEBAR_CSS.match(/\.bt-sec\[data-collapsed=false\]:hover\s+\.bt-sec-body-in::before\{([^}]*)\}/)?.[1] ?? ''
+  const paddingLeft = Number(bodyRule.match(/padding-left:\s*([\d.]+)px/)?.[1])
+  const railLeft = Number(railRule.match(/left:\s*([\d.]+)px/)?.[1])
+  const railWidth = Number(railRule.match(/width:\s*([\d.]+)px/)?.[1])
+  assert.ok(Number.isFinite(paddingLeft) && paddingLeft > 0, 'section body must reserve a left gutter for the guide rail')
+  assert.ok(Number.isFinite(railLeft) && railLeft >= 0, 'hover guide rail must specify a non-negative left offset')
+  assert.ok(Number.isFinite(railWidth) && railWidth > 0, 'hover guide rail must specify a positive width')
+  assert.ok(
+    railLeft + railWidth + 2 <= paddingLeft,
+    `hover guide rail (${railLeft}px + ${railWidth}px) must stay clear of row backgrounds starting at ${paddingLeft}px`,
+  )
 })

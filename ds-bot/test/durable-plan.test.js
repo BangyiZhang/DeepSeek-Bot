@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { taskStepTitle } from '../src/shared/durable-steps.js'
 
-const code = await build({ stdin: { contents: "export { durableStepRows } from './src/client/durable-plan.js'; export { durableTaskSummary } from './src/client/durable-tasks.js'", resolveDir: fileURLToPath(new URL('..', import.meta.url)) }, bundle: true, format: 'cjs', platform: 'node', write: false, external: ['react'] })
+const code = await build({ stdin: { contents: "export { durableStepRows } from './src/client/durable-plan.js'; export { durableTaskSummary } from './src/client/durable-tasks.js'", resolveDir: fileURLToPath(new URL('..', import.meta.url)) }, bundle: true, format: 'cjs', platform: 'node', write: false, external: ['react', 'react-dom'] })
 const module = { exports: {} }
 runInNewContext(code.outputFiles[0].text, { module, exports: module.exports, require: () => ({}) })
 const { durableStepRows, durableTaskSummary } = module.exports

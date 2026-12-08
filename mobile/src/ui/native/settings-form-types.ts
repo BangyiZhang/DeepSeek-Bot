@@ -12,9 +12,12 @@ export interface SettingsFormProps {
   lang: string
   langs: { id: string; label: string }[]
   banners: boolean
-  labels: { phone: string; team: string; appearance: string; language: string; banners: string }
+  enter: string
+  enters: { id: string; label: string }[]
+  labels: { phone: string; team: string; appearance: string; language: string; banners: string; enter: string }
   onTheme: (id: string) => void
   onLang: (id: string) => void
   onBanners: (on: boolean) => void
+  onEnter: (id: string) => void
   onOpen: (id: string) => void
 }

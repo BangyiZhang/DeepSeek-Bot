@@ -1,357 +1,810 @@
-import { createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { call } from '../../../ds-bot/src/client/api.js'
-import { Bubbles, ChatRows, Shimmer } from '../../../ds-bot/src/client/cells.js'
-import { ComposerPlus, ComposerVoice } from '../../../ds-bot/src/client/composer.js'
-import { sendsOnEnter } from '../../../ds-bot/src/client/enter-key.js'
+import { createElement as h, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { chatOfSession } from '../../../ds-bot/src/client/draft-keep.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { ArrowUpIcon } from '../../../ds-bot/src/client/icons.js'
-import { ModelChoiceDock } from '../../../ds-bot/src/client/model-menu.js'
-import { PendingQuestion } from '../../../ds-bot/src/client/questions.js'
+import { currentPart } from '../../../ds-bot/src/client/text.js'
+import { TextSelectionAction } from '../../../ds-bot/src/client/text-annotation.js'
+import { writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
+import { Transcript, adaptRoomItem, adaptRoomItems, mergeIncrementalItems, mergeLatestPage } from './chat-transcript.js'
+import {
+  ComposerArea,
+  bytesToBase64,
+  clearFailedSends,
+  extractDroppedFiles,
+  pruneFailedSends,
+  stageAttachmentItems,
+  withdrawQueuedText,
+} from './composer-area.js'
+import { formatClassicFileMention } from './composer-menus.js'
+import { revokeUrl } from './failed-send-bar.js'
+import { ChatErrorBoundary } from './error-boundary.js'
+import { queueRowText } from './queue-dock.js'
+import { createClassicSessionData } from './classic-session-data.js'
+import { ClassicPromptTrace, ClassicSessionBar, ClassicStatsFooter, useClassicTab } from './classic-session-ui.js'
+import { consumeActiveWorkspaceDrag, matchesWorkspaceDragDrop, peekActiveWorkspaceDrag } from './workspace-drag.js'
 
-// The chat follows its end while the user is this close to it.
-const FOLLOW_PX = 80
-const sameItem = (a, b) => (a.id !== undefined && b.id !== undefined
-  ? a.id === b.id && a.kind === b.kind && (a.time ?? null) === (b.time ?? null)
-  : a.kind === b.kind && a.time === b.time && a.text === b.text)
+const EMPTY_OBJ = {}
+const EMPTY_LIST = Object.freeze([])
+const NO_OBJ_HOOK = selector => selector(EMPTY_OBJ)
 
-// `room-chat` speaks the mobile API contract (kind: 'bot' with botId/name/color,
-// kind: 'event' with event: 'done'|'failed'|'schedule'|...). `ChatRows` expects
-// group rows as 'post' and 'relay' so members stay distinct and round events render
-// with RelayEvent instead of falling into the 1:1 'Message from a Bot' row.
-export function adaptRoomItem(item) {
-  if (!item || typeof item !== 'object') return item
-  if (item.kind === 'bot') {
-    return {
-      id: item.id,
-      kind: 'post',
-      seq: item.id,
-      botId: item.botId,
-      name: item.name,
-      color: item.color,
-      text: item.text,
-      time: item.time,
-      ...(Number.isFinite(item.duration) ? { duration: item.duration } : {}),
-      ...(item.whole?.file ? { file: item.whole.file, length: item.whole.length } : {}),
-    }
-  }
-  if (item.kind === 'event') {
-    return {
-      id: item.id,
-      kind: 'relay',
-      time: item.time,
-      reply: {
-        kind: item.event,
-        botId: item.botId,
-        name: item.name,
-        color: item.color,
-        text: item.text,
-        code: item.code,
-        time: item.time,
-      },
-    }
-  }
-  return item
+export {
+  ComposerArea,
+  Transcript,
+  adaptRoomItem,
+  adaptRoomItems,
+  bytesToBase64,
+  clearFailedSends,
+  mergeIncrementalItems,
+  mergeLatestPage,
+  pruneFailedSends,
 }
 
-export const adaptRoomItems = items => (Array.isArray(items) ? items.map(adaptRoomItem) : [])
+let pendingSendSeq = 0
 
-// Merges a refreshed newest page onto already-loaded history without discarding
-// earlier pages or rewinding the cursor.
-export function mergeLatestPage(currentItems, currentCursor, nextItems, nextCursor) {
-  if (currentItems.length === 0) return { items: nextItems, cursor: nextCursor }
-  if (nextItems.length === 0) return { items: [], cursor: nextCursor }
-  let cut = -1
-  for (const next of nextItems) {
-    for (let i = currentItems.length - 1; i >= 0; i -= 1) {
-      if (sameItem(currentItems[i], next)) { cut = i; break }
-    }
-    if (cut !== -1) break
-  }
-  if (cut > 0) return { items: [...currentItems.slice(0, cut), ...nextItems], cursor: currentCursor }
-  if (cut === 0) return { items: nextItems, cursor: nextCursor }
-  if (nextCursor && nextCursor.beforeSeq === undefined && Number.isInteger(nextCursor.part)) {
-    return { items: [...currentItems, ...nextItems], cursor: currentCursor }
-  }
-  return { items: nextItems, cursor: nextCursor }
+const WORKSPACE_FILE_MIME = 'application/x-dsb-workspace-file'
+
+function dragTypesOf(dataTransfer) {
+  const types = dataTransfer?.types
+  if (!types) return []
+  return typeof types.includes === 'function' ? types : Array.from(types)
 }
 
-const userItemKey = item => (item.id !== undefined ? `id:${item.id}` : `t:${item.time ?? ''}:${item.text}`)
+function hasWorkspaceFileDrag(dataTransfer) {
+  return dragTypesOf(dataTransfer).includes(WORKSPACE_FILE_MIME) || peekActiveWorkspaceDrag() !== null
+}
 
-// A Bot's own chat or a group chat: pages from `chat` / `room-chat`, new entries and
-// the reply being written from the feed. Entries that arrive while the first page loads wait for it.
-function useChat(botId, roomId, part, feed) {
-  const active = botId !== undefined || roomId !== undefined
-  const [view, setView] = useState({ sessionId: null, items: [], cursor: null, loading: active, failed: false })
-  const [stream, setStream] = useState(null)
-  const [pending, setPending] = useState([])
-  const ready = useRef(false)
-  const early = useRef([])
-  const busy = useRef(false)
-  const reloadQueued = useRef(false)
-  const gen = useRef(0)
-  const hasLoaded = useRef(false)
-  const knownUserIds = useRef(new Set())
-  const keep = useRef(null)
+function hasFileDrag(dataTransfer) {
+  const types = dragTypesOf(dataTransfer)
+  return types.includes('Files') || types.includes(WORKSPACE_FILE_MIME) || peekActiveWorkspaceDrag() !== null
+}
 
-  const load = useCallback(async (cursor, scroller, refresh = false) => {
-    if (!active) return
-    if (busy.current) {
-      if (cursor === undefined) reloadQueued.current = true
-      return
-    }
-    const myGen = gen.current
-    busy.current = true
-    if (cursor === undefined && !refresh) ready.current = false
-    if (!refresh) setView(current => ({ ...current, loading: true, failed: false }))
+function parseWorkspaceFilePayload(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === '') return null
+  if (text.startsWith('{')) {
     try {
-      const page = roomId !== undefined
-        ? await call('room-chat', { roomId, ...(cursor ? { cursor } : {}) })
-        : await call('chat', { botId, ...(cursor ? { cursor } : {}) })
-      if (gen.current !== myGen) return
-      const pageItems = roomId !== undefined ? adaptRoomItems(page.items) : (Array.isArray(page.items) ? page.items : [])
-      const pageSessionId = page.sessionId ?? part
-      if (cursor === undefined) {
-        const later = roomId !== undefined
-          ? []
-          : early.current.filter(entry => entry.sessionId === pageSessionId && !pageItems.some(item => sameItem(item, entry.item)))
-        early.current = []
-        ready.current = true
-        const mergedItems = [...pageItems, ...later.map(entry => entry.item)]
-        setView((current) => {
-          if (refresh && current.sessionId === pageSessionId && current.items.length > 0) {
-            const merged = mergeLatestPage(current.items, current.cursor, mergedItems, page.cursor)
-            return { ...current, items: merged.items, cursor: merged.cursor, loading: false, failed: false }
-          }
-          return { sessionId: pageSessionId, items: mergedItems, cursor: page.cursor, loading: false, failed: false }
-        })
-        if (roomId !== undefined) {
-          const initial = !hasLoaded.current
-          hasLoaded.current = true
-          const freshUsers = []
-          for (const item of pageItems) {
-            if (item.kind !== 'user') continue
-            const key = userItemKey(item)
-            if (knownUserIds.current.has(key)) continue
-            knownUserIds.current.add(key)
-            freshUsers.push(item)
-          }
-          if (freshUsers.length > 0) {
-            setPending((list) => {
-              if (list.length === 0) return list
-              const next = list.slice()
-              for (const item of freshUsers) {
-                const at = next.findIndex(entry => entry.text === item.text
-                  && (!initial || !Number.isFinite(item.time) || item.time >= entry.time - 2000))
-                if (at >= 0) next.splice(at, 1)
-              }
-              return next.length === list.length ? list : next
-            })
-          }
-        }
-      } else {
-        if (roomId !== undefined) {
-          for (const item of pageItems) {
-            if (item.kind === 'user') knownUserIds.current.add(userItemKey(item))
-          }
-        }
-        // Content added above the viewport would push the view down; keep its distance from the end.
-        if (scroller) keep.current = scroller.scrollHeight - scroller.scrollTop
-        setView(current => ({ ...current, items: [...pageItems, ...current.items], cursor: page.cursor, loading: false }))
+      const parsed = JSON.parse(text)
+      if (typeof parsed?.path === 'string' && parsed.path.trim() !== '') {
+        return { path: parsed.path.trim(), kind: parsed.kind === 'directory' || parsed.kind === 'dir' ? 'directory' : 'file' }
       }
-    } catch {
-      if (gen.current !== myGen) return
-      ready.current = cursor !== undefined || refresh || ready.current
-      if (!refresh) setView(current => ({ ...current, loading: false, failed: true }))
-    } finally {
-      if (gen.current === myGen) {
-        busy.current = false
-        if (reloadQueued.current) {
-          reloadQueued.current = false
-          void loadRef.current(undefined, undefined, true)
-        }
-      }
-    }
-  }, [active, botId, roomId, part])
-  const loadRef = useRef(load)
-  loadRef.current = load
+    } catch { /* fall through to plain string */ }
+  }
+  const isDir = text.endsWith('/') && text !== '/'
+  return { path: text, kind: isDir ? 'directory' : 'file' }
+}
 
-  // A new part starts the chat over.
+function revokeEntryUrls(entry) {
+  if (entry?.settled !== true || entry.revoked === true) return
+  entry.revoked = true
+  for (const url of entry.previewUrls ?? []) revokeUrl(url)
+}
+
+const SELECTION_SESSION_STATE = Object.freeze({ removed: false, subagent: null })
+const useSelectionSession = selector => selector(SELECTION_SESSION_STATE)
+const selectionHostT = key => (key === 'quote.add' ? t('Quote') : t(key))
+
+function selectionElementOf(node) {
+  if (!node) return null
+  if (node.nodeType === 1) return node
+  if (node.parentElement) return node.parentElement
+  return node.parentNode?.nodeType === 1 ? node.parentNode : null
+}
+
+function isMacPlatform() {
+  return typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+}
+
+async function copySelectedText(text) {
+  if (!text) return false
+  try {
+    const ok = await writeClipboard(text)
+    if (ok !== false) return true
+  } catch { /* fall through to navigator.clipboard */ }
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch { /* ignore */ }
+  return false
+}
+
+export const TextSelectionOverlay = memo(function TextSelectionOverlay({ sessionId, containerRef, insertQuoteRef, canQuote = true, actions, useRoster }) {
+  const [selection, setSelection] = useState(null)
+  const [box, setBox] = useState(null)
+  const hostRef = useRef(null)
+  const seqRef = useRef(0)
+  const interactingRef = useRef(false)
+
+  const dismiss = useCallback(() => {
+    interactingRef.current = false
+    setSelection(null)
+    setBox(null)
+  }, [])
+
+  const clearSelection = useCallback(() => {
+    try { window.getSelection?.()?.removeAllRanges?.() } catch { /* ignore */ }
+  }, [])
+
+  const readText = useCallback(() => {
+    const raw = window.getSelection?.()?.toString?.() ?? ''
+    if (raw.trim() !== '') return raw.trim()
+    return selection?.text ?? null
+  }, [selection])
+
+  const readCopyText = useCallback(() => {
+    const raw = window.getSelection?.()?.toString?.() ?? ''
+    if (raw.trim() !== '') return raw
+    return selection?.rawText ?? selection?.text ?? null
+  }, [selection])
+
+  const inputActions = useMemo(() => {
+    const insertQuote = (raw, annotation) => insertQuoteRef?.current?.(raw, annotation) === true
+    return { insertQuote, insertAnnotation: insertQuote }
+  }, [insertQuoteRef])
+
+  const place = useCallback((rect) => {
+    if (!rect || typeof window === 'undefined') return null
+    const pad = 12
+    const vw = window.innerWidth || 1280
+    const vh = window.innerHeight || 800
+    const measuredW = hostRef.current?.offsetWidth || 210
+    const measuredH = hostRef.current?.offsetHeight || 36
+    const centerX = rect.left + rect.width / 2
+    const left = Math.max(pad, Math.min(vw - measuredW - pad, Math.round(centerX - measuredW / 2)))
+    const preferTop = Math.round(rect.top - measuredH - 8)
+    const top = preferTop >= pad ? preferTop : Math.max(pad, Math.min(vh - measuredH - pad, Math.round(rect.bottom + 8)))
+    return { left, top }
+  }, [])
+
+  const hasSelection = selection !== null
+
   useEffect(() => {
-    const myGen = ++gen.current
-    busy.current = false
-    reloadQueued.current = false
-    ready.current = false
-    hasLoaded.current = false
-    early.current = []
-    knownUserIds.current.clear()
-    setPending([])
-    setStream(null)
-    setView({ sessionId: null, items: [], cursor: null, loading: active, failed: false })
-    if (active) void loadRef.current(undefined)
-    return () => {
-      if (gen.current === myGen) gen.current += 1
-      busy.current = false
-      reloadQueued.current = false
-    }
-  }, [active, botId, roomId, part])
+    interactingRef.current = false
+    dismiss()
+  }, [sessionId, dismiss])
 
-  useEffect(() => feed.on((event, data) => {
-    // The feed came back after a break: entries may have been missed.
-    if (event === 'hello') { if (ready.current) void loadRef.current(undefined, undefined, true); return }
-    if (roomId !== undefined) {
-      if (event === 'room' && data?.roomId === roomId) void loadRef.current(undefined, undefined, true)
-      return
+  const readContainerSelection = useCallback(() => {
+    const container = containerRef.current
+    const sel = window.getSelection?.()
+    if (!container || !sel || sel.isCollapsed || sel.rangeCount === 0) return null
+    const rawText = sel.toString()
+    const text = rawText.trim()
+    if (text === '') return null
+    const range = sel.getRangeAt(0)
+    const anchorEl = selectionElementOf(range.startContainer)
+    const focusEl = selectionElementOf(range.endContainer)
+    if (!anchorEl || !focusEl || !container.contains(anchorEl) || !container.contains(focusEl)) return null
+    if (anchorEl.closest?.('input, textarea, [contenteditable="true"]') || focusEl.closest?.('input, textarea, [contenteditable="true"]')) return null
+    const rect = range.getBoundingClientRect()
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null
+    const quotable = Boolean(anchorEl.closest?.('[data-text-interaction-source]') && focusEl.closest?.('[data-text-interaction-source]'))
+    return {
+      text,
+      rawText,
+      quotable,
+      rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height },
     }
-    if (botId === undefined || data?.botId !== botId || data.sessionId !== part) return
-    if (event === 'message') {
-      if (!ready.current) { early.current.push(data); return }
-      setView(current => (data.sessionId !== current.sessionId || current.items.some(item => sameItem(item, data.item)) ? current : { ...current, items: [...current.items, data.item] }))
-      if (data.item.kind === 'user') {
-        setPending((list) => {
-          const at = list.findIndex(entry => entry.text === data.item.text)
-          return at < 0 ? list : [...list.slice(0, at), ...list.slice(at + 1)]
-        })
+  }, [containerRef])
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return undefined
+    const isInHost = (node) => Boolean(hostRef.current && node && hostRef.current.contains(node))
+    const capture = (event) => {
+      if (event?.type === 'mouseup' && (event.button === 2 || (event.button === 0 && event.ctrlKey && isMacPlatform()))) return
+      if (isInHost(event?.target) || isInHost(document.activeElement) || interactingRef.current) return
+      const found = readContainerSelection()
+      if (!found) {
+        dismiss()
+        return
       }
-      if (data.item.kind === 'bot') setStream(null)
-    } else if (event === 'stream') {
-      if (data.phase === 'start') setStream({ attemptId: data.attemptId, text: '' })
-      else if (data.phase === 'end') setStream(current => (current?.attemptId === data.attemptId ? null : current))
-      else setStream(current => (current?.attemptId === data.attemptId ? { ...current, text: current.text + data.text } : current))
+      setSelection((prev) => {
+        if (event?.type !== 'mouseup'
+          && prev
+          && prev.text === found.text
+          && prev.rawText === found.rawText
+          && prev.quotable === found.quotable
+          && Math.abs(prev.rect.top - found.rect.top) < 2
+          && Math.abs(prev.rect.left - found.rect.left) < 2) {
+          return prev
+        }
+        seqRef.current += 1
+        return { key: seqRef.current, text: found.text, rawText: found.rawText, rect: found.rect, quotable: found.quotable }
+      })
     }
-  }), [feed, botId, roomId, part])
+    // Never preventDefault on contextmenu so the OS/browser native right-click menu
+    // opens with full system actions (Look Up, Copy, Speech, Services, etc.). Hide
+    // the floating pill bar so it does not overlap the native menu.
+    const onContextMenu = (event) => {
+      if (isInHost(event?.target) || isInHost(document.activeElement) || interactingRef.current) return
+      setSelection(prev => (prev ? null : prev))
+      setBox(prev => (prev ? null : prev))
+    }
+    document.addEventListener('mouseup', capture)
+    document.addEventListener('keyup', capture)
+    document.addEventListener('contextmenu', onContextMenu)
+    return () => {
+      document.removeEventListener('mouseup', capture)
+      document.removeEventListener('keyup', capture)
+      document.removeEventListener('contextmenu', onContextMenu)
+    }
+  }, [containerRef, dismiss, readContainerSelection])
 
-  // Shown at once: the message can come back on the feed before the request returns.
-  const send = async (text, actions, sessionId) => {
-    const myGen = gen.current
-    const entry = { kind: 'user', text, time: Date.now() }
+  useEffect(() => {
+    if (!hasSelection || typeof document === 'undefined' || typeof window === 'undefined') {
+      interactingRef.current = false
+      return undefined
+    }
+    const isInHost = (node) => Boolean(hostRef.current && node && hostRef.current.contains(node))
+    const onPointerDown = (event) => {
+      if (isInHost(event.target)) {
+        interactingRef.current = true
+        return
+      }
+      // Keep selection intact on right-click so the native OS context menu receives it.
+      if (event.button === 2 || (event.button === 0 && event.ctrlKey && isMacPlatform())) return
+      interactingRef.current = false
+      setSelection(prev => (prev ? null : prev))
+      setBox(prev => (prev ? null : prev))
+    }
+    const onFocusIn = (event) => {
+      if (isInHost(event.target)) interactingRef.current = true
+    }
+    const onSelectionChange = () => {
+      if (interactingRef.current || isInHost(document.activeElement)) return
+      const sel = window.getSelection?.()
+      if (!sel || sel.isCollapsed || sel.toString().trim() === '') dismiss()
+    }
+    const onScroll = () => {
+      if (interactingRef.current || isInHost(document.activeElement)) return
+      dismiss()
+    }
+    const scroller = containerRef.current
+    document.addEventListener('selectionchange', onSelectionChange)
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('focusin', onFocusIn, true)
+    scroller?.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('focusin', onFocusIn, true)
+      scroller?.removeEventListener('scroll', onScroll)
+    }
+  }, [hasSelection, containerRef, dismiss])
+
+  useLayoutEffect(() => {
+    if (!selection) { setBox(null); return undefined }
+    const reposition = () => setBox(place(selection.rect))
+    reposition()
+    window.addEventListener('resize', reposition)
+    return () => window.removeEventListener('resize', reposition)
+  }, [selection, place])
+
+  if (!selection || typeof document === 'undefined' || !document.body) return null
+  const style = box ? { left: `${box.left}px`, top: `${box.top}px` } : { left: `${Math.max(12, Math.round(selection.rect.left))}px`, top: `${Math.max(12, Math.round(selection.rect.top - 44))}px`, visibility: 'hidden' }
+  return createPortal(
+    h('div', { ref: hostRef, className: 'dsb-selection-host', style },
+      h(TextSelectionAction, {
+        key: selection.key,
+        sessionId,
+        dismiss,
+        readText,
+        readCopyText,
+        clearSelection,
+        inputActions,
+        useSession: useSelectionSession,
+        useRoster,
+        actions,
+        t: selectionHostT,
+        onCopy: copySelectedText,
+        canQuote: Boolean(canQuote && selection.quotable !== false),
+      })),
+    document.body,
+  )
+})
+
+// One conversation in the main view, split into `Transcript` (subscribes to the live
+// streaming session log) and `ComposerArea` (composer, docks, and queue, isolated from
+// streaming frames so streaming tokens never re-render the input or docks).
+export function Chat({ sessionId, team, registry, classic = false, onViewingSubagentChange, onSubagentCatalogChange, openSubagentRef }) {
+  const { actions, hooks, chat: feed } = team
+  const bot = hooks.useRoster(value => value.byId[sessionId])
+  const room = hooks.useRoster(value => value.roomsById[sessionId])
+  const isRoom = room !== undefined
+  // Always follow the Bot's current segment (parts may roll over mid-conversation).
+  const activeSessionId = isRoom ? sessionId : (bot ? currentPart(bot) : sessionId)
+  const agentId = hooks.useRoster(value => (!isRoom && !bot ? (value.agentOf?.[activeSessionId] ?? value.agentOf?.[sessionId]) : undefined))
+  const readOnly = hooks.useRoster(value => Boolean(value.readOnly))
+  const isAgent = agentId !== undefined
+  const isClassic = Boolean(classic || isAgent)
+  const classicSessionId = isAgent ? activeSessionId : null
+  const classicData = useMemo(() => classicSessionId ? createClassicSessionData(classicSessionId) : null, [classicSessionId])
+  const classicTabs = useClassicTab()
+  const traceActive = Boolean(classicData && classicTabs.tab === 'trace')
+  const name = bot?.name ?? room?.name ?? (isAgent ? 'DSH Agent' : '')
+
+  const [pending, setPending] = useState([])
+  const [dragging, setDragging] = useState(false)
+  const [draggingWorkspaceFile, setDraggingWorkspaceFile] = useState(false)
+  const [subagentStack, setSubagentStack] = useState([])
+  const [dmWriting, setDmWriting] = useState(false)
+  const [retryableFailure, setRetryableFailure] = useState(null)
+  const sendGen = useRef(0)
+  const dragDepth = useRef(0)
+  const addFilesRef = useRef(undefined)
+  const withdrawRef = useRef(undefined)
+  const insertQuoteRef = useRef(undefined)
+  const insertTextRef = useRef(undefined)
+  const runningRef = useRef(false)
+  const transcriptRef = useRef(null)
+  const pendingRef = useRef(undefined)
+  pendingRef.current = pending
+  const isRoomRef = useRef(isRoom)
+  isRoomRef.current = isRoom
+  const chatRef = useRef(null)
+  const [composerRootEl, setComposerRootEl] = useState(null)
+  const scroller = useRef(null)
+  const seenQueuedIdsRef = useRef(new Set())
+
+  useEffect(() => {
+    sendGen.current += 1
+    setSubagentStack([])
+    setDmWriting(false)
+    setRetryableFailure(null)
+    seenQueuedIdsRef.current = new Set()
+    setPending((list) => {
+      for (const entry of list) {
+        entry.removed = true
+        revokeEntryUrls(entry)
+      }
+      return []
+    })
+  }, [activeSessionId])
+
+  useEffect(() => () => {
+    for (const entry of pendingRef.current ?? []) {
+      entry.removed = true
+      revokeEntryUrls(entry)
+    }
+  }, [])
+
+  const onWritingChange = useCallback((next) => {
+    const flag = Boolean(next)
+    setDmWriting(prev => (prev === flag ? prev : flag))
+  }, [])
+
+  const clearPendingUsers = useCallback((freshUsers, initial) => {
+    setPending((list) => {
+      if (list.length === 0) return list
+      const next = list.slice()
+      const removed = []
+      for (const item of freshUsers) {
+        const itemImages = item.images ?? item.imageRefs?.length ?? 0
+        const itemFiles = item.fileCount ?? item.fileRefs?.length ?? (Array.isArray(item.files) ? item.files.length : 0)
+        const at = next.findIndex(entry => entry.text === item.text
+          && entry.imageCount === itemImages
+          && entry.fileCount === itemFiles
+          && (!initial || !Number.isFinite(item.time) || item.time >= entry.time - 2000))
+        if (at >= 0) removed.push(...next.splice(at, 1))
+      }
+      for (const entry of removed) {
+        entry.removed = true
+        revokeEntryUrls(entry)
+      }
+      return next.length === list.length ? list : next
+    })
+  }, [])
+
+  const onSessionUser = useCallback((text, time, initial, summary) => {
+    clearPendingUsers([{
+      text,
+      time,
+      images: summary?.images ?? 0,
+      fileCount: summary?.files ?? 0,
+    }], initial)
+  }, [clearPendingUsers])
+
+  const viewingSubagent = !isRoom && subagentStack.length > 0 ? subagentStack.at(-1) : null
+  const subagentContinuable = Boolean(viewingSubagent && viewingSubagent.mode === 'continuable')
+  const subagentReadOnly = Boolean(viewingSubagent && !subagentContinuable)
+  useEffect(() => {
+    onViewingSubagentChange?.(Boolean(viewingSubagent))
+    return () => { onViewingSubagentChange?.(false) }
+  }, [Boolean(viewingSubagent), onViewingSubagentChange])
+  const viewedSessionId = viewingSubagent ? viewingSubagent.sessionId : activeSessionId
+  const composerSessionId = subagentContinuable ? viewedSessionId : activeSessionId
+  const subagentAncestors = useMemo(() => {
+    if (!viewingSubagent || subagentStack.length <= 1 || !activeSessionId) return undefined
+    return [
+      { sessionId: activeSessionId },
+      ...subagentStack.slice(0, -1).map(item => ({ sessionId: item.sessionId, ...(item.mode ? { mode: item.mode } : {}) })),
+    ]
+  }, [viewingSubagent, subagentStack, activeSessionId])
+  const openSubagent = useCallback((entry) => {
+    if (!entry?.sessionId || !entry?.parentSessionId) return
+    transcriptRef.current?.resetFollow?.()
+    setSubagentStack(prev => (prev.at(-1)?.sessionId === entry.sessionId ? prev : [...prev, entry]))
+  }, [])
+  useEffect(() => {
+    if (!openSubagentRef) return undefined
+    openSubagentRef.current = openSubagent
+    return () => {
+      if (openSubagentRef.current === openSubagent) openSubagentRef.current = null
+    }
+  }, [openSubagentRef, openSubagent])
+  useEffect(() => {
+    if (viewedSessionId === activeSessionId) return
+    sendGen.current += 1
+    setDmWriting(false)
+    seenQueuedIdsRef.current = new Set()
+    setPending((list) => {
+      for (const entry of list) {
+        entry.removed = true
+        revokeEntryUrls(entry)
+      }
+      return []
+    })
+  }, [viewedSessionId, activeSessionId])
+  const popSubagent = useCallback(() => {
+    transcriptRef.current?.resetFollow?.()
+    setSubagentStack(prev => prev.slice(0, -1))
+  }, [])
+  const selectSubagentDepth = useCallback((depth) => {
+    transcriptRef.current?.resetFollow?.()
+    setSubagentStack(prev => prev.slice(0, Math.max(0, depth)))
+  }, [])
+  const selectClassicSubagent = useCallback((path) => {
+    transcriptRef.current?.resetFollow?.()
+    setSubagentStack(path)
+  }, [])
+
+  useEffect(() => {
+    const root = composerRootEl
+    const chatEl = chatRef.current
+    if (!root || !chatEl) return undefined
+    let lastPx = 0
+    const applyPx = (raw) => {
+      const hPx = Math.round(raw)
+      if (hPx > 0 && hPx !== lastPx) {
+        lastPx = hPx
+        const next = `${hPx}px`
+        if (chatEl.style.getPropertyValue('--bt-composer-h') !== next) {
+          chatEl.style.setProperty('--bt-composer-h', next)
+        }
+      }
+    }
+    applyPx(root.getBoundingClientRect?.().height ?? root.offsetHeight ?? 0)
+    if (typeof ResizeObserver === 'function') {
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries?.[0]
+        const boxH = entry?.borderBoxSize?.[0]?.blockSize ?? entry?.contentRect?.height
+        applyPx(boxH ?? root.getBoundingClientRect?.().height ?? root.offsetHeight ?? 0)
+      })
+      observer.observe(root)
+      return () => observer.disconnect()
+    }
+    return undefined
+  }, [composerRootEl])
+
+  // Shown at once: the message can arrive on the follow/feed before the request returns.
+  const send = useCallback(async (text, items = [], options = {}) => {
+    transcriptRef.current?.followBottom?.()
+    const myGen = sendGen.current
+    const sendMode = options?.mode === 'steer' ? 'steer' : (options?.mode === 'queue' ? 'queue' : undefined)
+    const pendingAttachments = items.map(item => (item.isImage
+      ? { type: 'image', attachment: { name: item.name, previewUrl: item.previewUrl } }
+      : { type: 'file', attachment: { name: item.name, bytes: item.size } }))
+    const imageCount = items.filter(item => item.isImage).length
+    const fileCount = items.length - imageCount
+    const entry = {
+      requestId: `pending-${++pendingSendSeq}`,
+      queued: runningRef.current && !isRoomRef.current && sendMode !== 'steer',
+      kind: 'user',
+      text,
+      attachments: pendingAttachments,
+      imageCount,
+      fileCount,
+      previewUrls: items.map(item => item.previewUrl).filter(Boolean),
+      settled: false,
+      removed: false,
+      revoked: false,
+      time: Date.now(),
+    }
     setPending(list => [...list, entry])
-    actions.noteSent(sessionId)
+    const targetId = composerSessionId
+    const cancelSent = actions.noteSent(targetId, { requestId: entry.requestId, text: entry.text, time: entry.time })
+    let lastHadPreStaged = false
+    const dispatchSend = async (forceReupload) => {
+      const { images: imageIds, files: fileIds, hadPreStaged } = await stageAttachmentItems(items, actions, {
+        forceReupload,
+        pendingUploads: options?.pendingUploads,
+        limits: options?.limits,
+        sessionId: targetId,
+      })
+      if (!forceReupload) lastHadPreStaged = hadPreStaged
+      const sendOpts = {
+        ...(imageIds.length > 0 ? { images: imageIds } : {}),
+        ...(fileIds.length > 0 ? { files: fileIds } : {}),
+        ...(sendMode === 'steer' ? { mode: 'steer' } : {}),
+      }
+      if (Object.keys(sendOpts).length > 0) {
+        await actions.send(targetId, text, sendOpts)
+      } else {
+        await actions.send(targetId, text)
+      }
+    }
     try {
-      await actions.send(sessionId, text)
+      try {
+        await dispatchSend(false)
+      } catch (firstError) {
+        if (firstError?.code === 'bot/stale' && lastHadPreStaged) {
+          await dispatchSend(true)
+        } else {
+          throw firstError
+        }
+      }
+      // Ownership of previewUrls transfers here: if pending already cleared (e.g. fast SSE or
+      // rollover before React committed a re-render), revoke immediately via `entry.removed`.
+      entry.settled = true
+      if (entry.removed) revokeEntryUrls(entry)
     } catch (error) {
-      if (gen.current === myGen) setPending(list => list.filter(item => item !== entry))
+      if (typeof cancelSent === 'function') cancelSent()
+      if (sendGen.current === myGen) {
+        entry.removed = true
+        setPending(list => list.filter(item => item !== entry))
+      }
       throw error
     }
+  }, [composerSessionId, actions])
+
+  const roomId = room?.id
+  const botId = bot?.id
+  const onStop = useMemo(() => {
+    if (readOnly) return undefined
+    if (subagentContinuable && viewedSessionId) {
+      if (typeof actions.stopSubagent === 'function') {
+        return () => actions.stopSubagent(viewedSessionId, viewingSubagent.parentSessionId)
+      }
+      if (agentId && typeof actions.stopAgent === 'function') {
+        return () => actions.stopAgent(agentId, viewedSessionId)
+      }
+      return undefined
+    }
+    if (isRoom) {
+      return typeof actions.stopRoomWork === 'function' && roomId ? () => actions.stopRoomWork(roomId) : undefined
+    }
+    if (botId && typeof actions.stopChat === 'function') return () => actions.stopChat(botId)
+    if (agentId && typeof actions.stopAgent === 'function') return () => actions.stopAgent(agentId, activeSessionId)
+    return undefined
+  }, [readOnly, subagentContinuable, viewedSessionId, viewingSubagent?.parentSessionId, isRoom, roomId, botId, agentId, activeSessionId, actions])
+
+  // Only lock the composer while waiting for an initial model assignment (no model set yet).
+  // Once a Bot has a model (even if kickoff was held after a blocking failure), keep input editable.
+  const waitingForModel = !subagentContinuable && bot?.waiting === true && !bot?.model
+  const locked = waitingForModel || readOnly
+  const useSessionQueues = hooks.useSessionQueues ?? NO_OBJ_HOOK
+
+  // Once an optimistic message lands in the live Queue Dock, drop its faded pending bubble
+  // from the transcript so queued messages are never shown twice. Track seen queue item IDs
+  // so an already-queued identical message never clears a second in-flight send early.
+  const queuedRows = useSessionQueues(map => map?.[composerSessionId] ?? EMPTY_LIST)
+  useEffect(() => {
+    if (!Array.isArray(queuedRows) || queuedRows.length === 0) return
+    const seen = seenQueuedIdsRef.current
+    const freshRows = []
+    for (const row of queuedRows) {
+      const rowId = typeof row?.id === 'string' ? row.id : ''
+      if (rowId !== '') {
+        if (seen.has(rowId)) continue
+        seen.add(rowId)
+      }
+      freshRows.push(row)
+    }
+    if (freshRows.length === 0) return
+    const queuedUsers = freshRows.map((row) => {
+      const blocks = Array.isArray(row?.content) ? row.content : []
+      let images = 0
+      let files = 0
+      for (const block of blocks) {
+        if (block?.type === 'image') images += 1
+        else if (block?.type === 'file') files += 1
+      }
+      return { text: queueRowText(blocks), images, fileCount: files }
+    })
+    clearPendingUsers(queuedUsers, false)
+  }, [queuedRows, clearPendingUsers])
+
+  const onDragEnter = (event) => {
+    if (locked || !hasFileDrag(event.dataTransfer)) return
+    event.preventDefault()
+    dragDepth.current += 1
+    setDragging(true)
+    setDraggingWorkspaceFile(hasWorkspaceFileDrag(event.dataTransfer))
   }
-  return { view, stream, pending, load, send, keep }
-}
-
-// What the Bot views' voice button asks of a composer (DSH's composer in the plugin):
-// where the caret is, and text put in there.
-function useInput(field, setText) {
-  return useMemo(() => ({
-    captureInsertion: () => (field.current ? { start: field.current.selectionStart, end: field.current.selectionEnd } : null),
-    insertText: (value, at) => setText((current) => {
-      const start = Math.min(at?.start ?? current.length, current.length)
-      return current.slice(0, start) + value + current.slice(Math.max(start, at?.end ?? start))
-    }),
-  }), [field, setText])
-}
-
-function Composer({ sessionId, placeholder, disabled, onSend, actions, useUi, useRoster }) {
-  const [text, setText] = useState('')
-  const [error, setError] = useState(null)
-  const field = useRef(null)
-  const inputActions = useInput(field, setText)
-  const enterToSend = useRoster(state => sendsOnEnter(state.prefs))
-  useLayoutEffect(() => {
-    const node = field.current
-    node.style.height = 'auto'
-    node.style.height = `${node.scrollHeight}px`
-  }, [text])
-  useEffect(() => { if (!disabled) field.current?.focus() }, [sessionId, disabled])
-  const submit = async () => {
-    const value = text.trim()
-    if (value === '' || disabled) return
-    setError(null)
-    setText('')
-    try {
-      await onSend(value)
-    } catch (failure) {
-      setText(current => (current === '' ? value : current))
-      setError(failure.message)
+  const onDragOver = (event) => {
+    if (locked || !hasFileDrag(event.dataTransfer)) return
+    event.preventDefault()
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+  }
+  const onDragLeave = (event) => {
+    if (dragDepth.current === 0) return
+    event.preventDefault()
+    dragDepth.current = Math.max(0, dragDepth.current - 1)
+    if (dragDepth.current === 0) {
+      setDragging(false)
+      setDraggingWorkspaceFile(false)
     }
   }
-  return h('div', { className: 'dsb-composer-wrap' },
-    error ? h('p', { className: 'dsb-composer-error', role: 'alert' }, error) : null,
-    h('div', { className: 'dsb-composer', 'data-composer-card': '', 'data-multiline': text.includes('\n') || undefined },
-      h('div', { className: 'dsb-composer-tools' }, h(ComposerPlus, { sessionId, inputActions, useRoster, actions })),
-      h('div', { className: 'dsb-composer-input', 'data-input-scroll': '' },
-        h('textarea', {
-          ref: field,
-          rows: 1,
-          value: text,
-          disabled,
-          placeholder,
-          'aria-label': placeholder,
-          'data-composer-input': '',
-          onChange: event => setText(event.target.value),
-          onKeyDown: (event) => {
-            if (event.key === 'Enter' && enterToSend && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-              event.preventDefault()
-              void submit()
-            }
-          },
-        })),
-      h('div', { className: 'dsb-composer-trailing' },
-        h(ComposerVoice, { sessionId, inputActions, actions, useUi, useRoster }),
-        h('button', { type: 'button', className: 'dsb-send', disabled: disabled || text.trim() === '', 'aria-label': t('Send message'), title: t('Send message'), onClick: () => { void submit() } }, h(ArrowUpIcon)))))
-}
-
-// One conversation in the main view, drawn with the Bot views' own rows, cards and docks.
-export function Chat({ sessionId, team }) {
-  const { actions, hooks, chat: feed } = team
-  const roster = hooks.useRoster(value => value)
-  const bot = roster.byId[sessionId]
-  const room = roster.roomsById[sessionId]
-  const name = bot?.name ?? room?.name ?? ''
-  const { view, stream, pending, load, send, keep } = useChat(bot?.id, room?.id, sessionId, feed)
-  useEffect(() => {
-    document.body?.toggleAttribute?.('data-bt-room', room !== undefined)
-    return () => { document.body?.removeAttribute?.('data-bt-room') }
-  }, [room !== undefined])
-  const scroller = useRef(null)
-  const follow = useRef(true)
-  const question = roster.questions?.[sessionId]
-  const running = hooks.useSessionStatus(map => map.get(sessionId)?.running === true)
-
-  useLayoutEffect(() => {
-    const node = scroller.current
-    if (keep.current !== null) {
-      node.scrollTop = node.scrollHeight - keep.current
-      keep.current = null
-    } else if (follow.current) node.scrollTop = node.scrollHeight
-  }, [view.items, stream, pending, running, question])
-
-  const onScroll = () => {
-    const node = scroller.current
-    follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < FOLLOW_PX
+  const onDrop = (event) => {
+    dragDepth.current = 0
+    setDragging(false)
+    setDraggingWorkspaceFile(false)
+    if (locked) return
+    const wsRaw = typeof event.dataTransfer?.getData === 'function'
+      ? event.dataTransfer.getData(WORKSPACE_FILE_MIME)
+      : ''
+    const internalWsDrag = consumeActiveWorkspaceDrag()
+    if (wsRaw) {
+      event.preventDefault()
+      const wsPayload = parseWorkspaceFilePayload(wsRaw)
+      if (wsPayload) {
+        const mention = formatClassicFileMention(wsPayload, false, { closeDirectory: true })
+        if (mention && typeof insertTextRef.current === 'function') {
+          insertTextRef.current(mention.endsWith(' ') ? mention : `${mention} `)
+        } else if (typeof actions.mentionWorkspaceFile === 'function') {
+          actions.mentionWorkspaceFile(activeSessionId, wsPayload.path)
+        } else if (mention) {
+          feed?.emit?.('insert-file-mention', { sessionId: activeSessionId, path: wsPayload.path, text: mention.endsWith(' ') ? mention : `${mention} ` })
+        }
+      }
+      return
+    }
+    const { files, skippedDirs } = extractDroppedFiles(event.dataTransfer)
+    if (matchesWorkspaceDragDrop(internalWsDrag, files, skippedDirs)) {
+      event.preventDefault()
+      const wsPayload = { path: internalWsDrag.path, kind: internalWsDrag.kind === 'dir' ? 'directory' : 'file' }
+      const mention = formatClassicFileMention(wsPayload, false, { closeDirectory: true })
+      if (mention && typeof insertTextRef.current === 'function') {
+        insertTextRef.current(mention.endsWith(' ') ? mention : `${mention} `)
+      } else if (typeof actions.mentionWorkspaceFile === 'function') {
+        actions.mentionWorkspaceFile(activeSessionId, wsPayload.path)
+      } else if (mention) {
+        feed?.emit?.('insert-file-mention', { sessionId: activeSessionId, path: wsPayload.path, text: mention.endsWith(' ') ? mention : `${mention} ` })
+      }
+      return
+    }
+    if (files.length === 0 && skippedDirs === 0) return
+    event.preventDefault()
+    addFilesRef.current?.(files, skippedDirs > 0 ? { skippedDirs } : null)
   }
-  const earlier = view.loading && view.sessionId !== null ? h(Shimmer, null, t('Loading earlier messages…'))
-    : view.failed ? h('button', { type: 'button', className: 'bt-soft', onClick: () => load(view.cursor ?? undefined, scroller.current) }, t('Couldn’t load earlier messages · Retry'))
-      : view.cursor ? h('button', { type: 'button', className: 'bt-soft', onClick: () => load(view.cursor, scroller.current) }, t('Load earlier')) : null
-  const waiting = bot?.waiting === true
 
-  return h('div', { className: 'dsb-chat' },
-    h('div', { ref: scroller, className: 'dsb-scroll', 'data-conversation-scroll': '', onScroll },
-      h('div', { className: 'dsb-column' },
-        earlier ? h('div', { className: 'bt-earlier-top' }, earlier) : null,
-        h('div', { className: 'dsb-flow', 'data-chat-flow': '', role: 'feed', 'aria-label': name, 'aria-busy': view.loading },
-          h(ChatRows, { items: view.items, sessionId, roster, actions, useUi: hooks.useUi, clock: true }),
-          pending.length ? h('div', { className: 'dsb-pending' }, h(ChatRows, { items: pending, sessionId, roster, actions })) : null,
-          stream?.text ? h(Bubbles, { texts: [stream.text], roster, selfId: bot?.id, actions, streaming: true, sessionId }) : null,
-          // The Bot views' activity row (from the header pill) draws itself in here.
-          h('div', { 'data-chat-running': '' }),
-          question ? h(PendingQuestion, { key: JSON.stringify([sessionId, question.id]), sessionId, question, actions, inline: true, enterToSend: sendsOnEnter(roster.prefs) }) : null))),
-    h('div', { className: 'dsb-composer-root' },
-      h(ModelChoiceDock, { sessionId, useRoster: hooks.useRoster, actions }),
-      h(Composer, {
-        sessionId,
-        disabled: waiting,
-        placeholder: waiting ? t('Pick a model and {name} can start.', { name }) : name ? t('Message {name}', { name }) : t('Message'),
-        onSend: text => send(text, actions, sessionId),
-        actions,
-        useUi: hooks.useUi,
-        useRoster: hooks.useRoster,
-      })))
+  const onContinueFailure = useMemo(() => {
+    if (readOnly || isRoom) return null
+    if (botId && typeof actions.resume === 'function') return () => actions.resume(botId)
+    if (isAgent) return () => send(t('Continue'))
+    return null
+  }, [readOnly, isRoom, botId, isAgent, actions, send])
+
+  const activeChatId = hooks.useRoster(r => chatOfSession(r, composerSessionId)?.id ?? null)
+  const activeChatKey = activeChatId ?? composerSessionId
+  const onWithdraw = useCallback(
+    text => withdrawQueuedText({ chatId: activeChatId, chatKey: activeChatKey, sessionId: composerSessionId, text }),
+    [activeChatId, activeChatKey, composerSessionId],
+  )
+  const transcriptPending = useMemo(() => pending.filter(entry => !entry.queued), [pending])
+  const pendingQueue = useMemo(
+    () => pending.filter(entry => entry.queued).map(entry => ({
+      requestId: entry.requestId,
+      text: entry.text,
+      attachments: (entry.attachments ?? []).map(att => (att.type === 'image'
+        ? { type: 'image', value: { previewUrl: att.attachment?.previewUrl, name: att.attachment?.name } }
+        : { type: 'file', value: { name: att.attachment?.name, bytes: att.attachment?.bytes } })),
+    })),
+    [pending],
+  )
+
+  const transcript = h(ChatErrorBoundary, { name: 'transcript', resetKey: viewedSessionId ?? activeSessionId, variant: 'pane', actions },
+    h(Transcript, {
+      sessionId,
+      activeSessionId,
+      viewedSessionId,
+      viewingSubagent,
+      subagentStack,
+      subagentAncestors,
+      bot,
+      room,
+      isRoom,
+      isAgent,
+      isClassic,
+      classicData,
+      name,
+      readOnly,
+      pending,
+      transcriptPending,
+      scrollerRef: scroller,
+      transcriptRef,
+      onClearPendingUsers: clearPendingUsers,
+      onSessionUser,
+      onWritingChange,
+      onRetryableFailureChange: setRetryableFailure,
+      onOpenSubagent: openSubagent,
+      onPopSubagent: popSubagent,
+      onSelectSubagentDepth: selectSubagentDepth,
+      onSubagentCatalogChange,
+      actions,
+      hooks,
+      feed,
+      registry,
+    }))
+  const composer = h(ChatErrorBoundary, { name: 'composer', resetKey: composerSessionId, variant: 'compact', actions },
+    h(ComposerArea, {
+      activeSessionId,
+      viewedSessionId,
+      botId,
+      isRoom,
+      isClassic,
+      name,
+      locked,
+      waitingForModel,
+      readOnly,
+      viewingSubagent,
+      dmWriting,
+      pendingQueue,
+      composerRootRef: setComposerRootEl,
+      addFilesRef,
+      withdrawRef,
+      insertQuoteRef,
+      insertTextRef,
+      retryableFailure,
+      onContinueFailure,
+      runningRef,
+      onSend: send,
+      onStop,
+      onWithdraw,
+      popSubagent,
+      actions,
+      hooks,
+      feed,
+    }))
+  return h('div', {
+    ref: chatRef,
+    className: isClassic ? 'dsb-chat dsb-classic-chat' : 'dsb-chat',
+    'data-classic': isClassic ? '' : undefined,
+    'data-bt-room': isRoom ? '' : undefined,
+    'data-dragging': dragging || undefined,
+    onDragEnter: traceActive ? undefined : onDragEnter,
+    onDragOver: traceActive ? undefined : onDragOver,
+    onDragLeave: traceActive ? undefined : onDragLeave,
+    onDrop: traceActive ? undefined : onDrop,
+  },
+  dragging ? h('div', { className: 'dsb-dropzone', 'aria-hidden': true },
+    h('div', { className: 'dsb-dropzone-card' }, draggingWorkspaceFile ? t('Drop to reference file') : t('Drop files to attach'))) : null,
+  classicData ? h(ClassicSessionBar, {
+    key: `bar:${classicSessionId}`,
+    sessionId: classicSessionId,
+    data: classicData,
+    tabs: classicTabs,
+    viewedId: viewingSubagent?.sessionId,
+    onSelect: selectClassicSubagent,
+  }) : null,
+  classicData ? h('div', { className: 'dsb-classic-panels' },
+    h('section', { ...classicTabs.panelProps('conversation'), className: 'dsb-classic-conversation', inert: traceActive },
+      transcript, composer),
+    h(ClassicPromptTrace, {
+      key: classicSessionId,
+      sessionId: classicSessionId,
+      data: classicData,
+      active: traceActive,
+      panelProps: classicTabs.panelProps('trace'),
+    })) : transcript,
+  classicData ? null : composer,
+  classicData && !viewingSubagent ? h(ClassicStatsFooter, { data: classicData }) : null,
+  !traceActive ? h(TextSelectionOverlay, {
+    sessionId: composerSessionId,
+    containerRef: scroller,
+    insertQuoteRef,
+    canQuote: !subagentReadOnly && !readOnly && !locked,
+    actions,
+    useRoster: hooks.useRoster,
+  }) : null)
 }

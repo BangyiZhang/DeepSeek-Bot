@@ -47,7 +47,7 @@ const mod = run(outputFiles[0].text)
 const render = (component, props) => {
   current = { index: 0, slots: [], effects: [] }
   const tree = mod[component](props)
-  return tree
+  return tree && typeof tree.type === 'function' && tree.type.name === 'ActionCard' ? tree.type(tree.props) : tree
 }
 const texts = (node, found = []) => {
   if (typeof node === 'string' || typeof node === 'number') found.push(String(node))
@@ -66,11 +66,29 @@ const buttons = (node, found = []) => {
   return found
 }
 
-test('the app-access card orders its buttons Deny, This time, Always', () => {
-  const actions = { computerAppAnswer: async () => true }
+test('the app-access card orders its buttons Deny, This time, Always, Full access', () => {
+  const answered = []
+  const actions = { computerAppAnswer: async (id, choice) => { answered.push([id, choice]); return true } }
   const ask = { id: 'a1', sessionId: 'w1', botName: 'Writer', appName: 'Notes' }
   const tree = render('PendingAppAccess', { ask, actions, inline: true })
-  assert.deepEqual(buttons(tree), ['Deny', 'This time', 'Always'])
+  const findButtons = (node, list = []) => {
+    if (Array.isArray(node)) node.forEach(item => findButtons(item, list))
+    else if (node && typeof node === 'object') {
+      if (node.type === 'button') list.push(node)
+      if (node.props?.children) findButtons(node.props.children, list)
+    }
+    return list
+  }
+  const rendered = findButtons(tree)
+  assert.deepEqual(rendered.map(btn => texts(btn.props?.children).join('')), ['Deny', 'This time', 'Always', 'Full access'])
+  const fullBtn = rendered.find(btn => texts(btn.props?.children).join('') === 'Full access')
+  assert.ok(fullBtn)
+  assert.match(fullBtn.props.className, /bt-card-btn-danger/)
+  fullBtn.props.onClick()
+  assert.deepEqual(answered, [['a1', 'full']])
+  const roTree = render('PendingAppAccess', { ask, actions, inline: true, readOnly: true })
+  const roBtns = findButtons(roTree)
+  assert.equal(roBtns.every(btn => btn.props?.disabled === true), true)
 })
 
 test('AppAccessDock in a Bot own chat skips group-session asks and shows own-chat asks (#1623)', () => {
@@ -103,7 +121,7 @@ test('the settings page draws the switch, the provider line and one level picker
 })
 
 test('a missing provider package shows the install command and says the levels wait (#1050)', () => {
-  const install = { packages: ['@deepseek-ai/dsh-computer-use@0.2.2-rc.1'], command: 'pnpm --dir "/p" add @deepseek-ai/dsh-computer-use@0.2.2-rc.1' }
+  const install = { packages: ['@deepseek-ai/dsh-computer-use@0.2.2-rc.5'], command: 'pnpm --dir "/p" add @deepseek-ai/dsh-computer-use@0.2.2-rc.5' }
   const roster = { bots: [{ id: 'w1', name: 'Writer' }], computer: { enabled: true, provider: { state: 'missing', message: 'x is not installed in this DSH.', install } } }
   const Row = props => ({ type: 'row', props })
   const tree = render('ComputerPage', {
@@ -136,6 +154,28 @@ test('the control card shows the level picker and the Always apps with Revoke', 
   function h3(children) { return { type: 'row', props: { children } } }
   assert.ok(texts(tree).includes('Revoke'))
   assert.ok(texts(tree).includes('Notes'))
+})
+
+test('the control card links to Computer use settings when disabled', () => {
+  const bot = { id: 'w1', name: 'Writer' }
+  const opened = []
+  const tree = render('BotComputerCard', {
+    bot, roster: { computer: { enabled: false } },
+    actions: { openSettings: page => opened.push(page) }, run: p => p,
+    Card: ({ children }) => ({ type: 'card', props: { children } }),
+    Row: ({ label, hint, children }) => ({ type: 'row', props: { label, hint, children } }),
+  })
+  const findBtn = (node) => {
+    if (Array.isArray(node)) { for (const c of node) { const hit = findBtn(c); if (hit) return hit } return null }
+    if (!node || typeof node !== 'object') return null
+    if (node.type === 'button') return node
+    return findBtn(node.props?.children)
+  }
+  const btn = findBtn(tree)
+  assert.ok(btn, 'Turn on button renders when computer use is off')
+  assert.deepEqual(texts(btn), ['Turn on'])
+  btn.props.onClick()
+  assert.deepEqual(opened, ['computer'])
 })
 
 test('the computer view shows the state, steps and the action buttons', () => {
@@ -194,7 +234,7 @@ test('the computer settings page sits inside the scroll container', () => {
   assert.match(code, /case 'computer': return h\(ComputerPage/)
   const scroll = code.indexOf("className: 'bt-settings-scroll bt-settings-page bt-settings-parts'")
   assert.ok(scroll > 0)
-  assert.ok(code.indexOf('partPage(key)', scroll) > scroll)
+  assert.ok(code.indexOf('partPage(shown)', scroll) > scroll)
 })
 
 // The computer styles register in their own effect, like the other style packs.

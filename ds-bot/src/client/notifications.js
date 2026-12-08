@@ -1,65 +1,14 @@
 // The window that is not being looked at says so: a Bot replied, or a card waits on the
-// user (#1504). The switches live beside the window, the shell decides whether it is in
-// front, and a click brings the window forward and opens that conversation.
-import { createElement as h, useEffect, useRef, useState } from 'react'
+// user (#1504). The headless watcher and prefs store live in `notification-watcher.js`
+// so cold-start overlays never pull `bot-settings.js` just for `Switch`.
+import { createElement as h, useEffect, useState } from 'react'
 import { Switch } from './bot-settings.js'
 import { t } from './i18n.js'
-import { NOTIFY_KEY, badgeOf, noticesFor, notificationRows, readNotifyPrefs, writeNotifyPrefs } from './notify.js'
+import { NotificationWatcher, changeNotify, isMuted, toggleMuted, useNotifyPrefs } from './notification-watcher.js'
 
-const shellNotify = notice => Promise.resolve(bridge()?.notify?.(notice)).catch(() => {})
+export { NotificationWatcher, changeNotify, isMuted, toggleMuted, useNotifyPrefs }
+
 const bridge = () => (typeof window === 'undefined' ? undefined : window.dsBotApp)
-const prefsNow = () => readNotifyPrefs(typeof localStorage === 'undefined' ? null : localStorage.getItem(NOTIFY_KEY))
-const savePrefs = (next) => {
-  try { localStorage.setItem(NOTIFY_KEY, JSON.stringify(next)) } catch { /* storage unavailable */ }
-  return next
-}
-
-/** The switches as this window holds them; a change reaches every listener here. */
-const listeners = new Set()
-let current = prefsNow()
-export function useNotifyPrefs() {
-  const [, bump] = useState(0)
-  useEffect(() => {
-    const run = () => bump(value => value + 1)
-    listeners.add(run)
-    return () => { listeners.delete(run) }
-  }, [])
-  return current
-}
-export function changeNotify(change) {
-  current = savePrefs(writeNotifyPrefs(current, change))
-  for (const run of listeners) run()
-  return current
-}
-
-/**
- * Watch every conversation's status and say what the user cannot see: a reply finishing
- * in a chat that is not on screen, or a card starting to wait on them.
- */
-export function NotificationWatcher({ useSessions, useSessionStatus, useRoster, useWork, actions }) {
-  const work = useWork(value => value)
-  const roster = useRoster(value => value)
-  const statuses = useSessionStatus(map => map)
-  const viewing = useSessions(list => Object.values(list.byId).find(session => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null)
-  // null until the first snapshot: what waits when the window opens is no news.
-  const previous = useRef(null)
-  useEffect(() => {
-    const shell = bridge()
-    shell?.onOpenSession?.((sessionId) => { actions.openSession?.(sessionId) })
-    return undefined
-  }, [])
-  useEffect(() => {
-    const prefs = prefsNow()
-    const open = document.hasFocus?.() !== false && document.visibilityState !== 'hidden'
-    const rows = notificationRows({ statuses, roster, approvals: work.approvals })
-    const { notices, next } = noticesFor({ previous: previous.current, rows, viewing, focused: open, prefs })
-    for (const notice of notices) void shellNotify(notice)
-    // Until the roster is ready a snapshot is no baseline, so what waits at start stays quiet.
-    previous.current = roster.ready === false && previous.current === null ? null : next
-    bridge()?.setBadge?.(badgeOf(rows))
-  }, [statuses, viewing, roster, work])
-  return null
-}
 
 export function NotificationsRow() {
   const prefs = useNotifyPrefs()
@@ -79,12 +28,4 @@ export function NotificationsRow() {
       label: t('Notifications'), on: prefs.enabled === true,
       onChange: next => changeNotify({ enabled: next }),
     })))
-}
-
-/** Whether this conversation is muted, for the context menu's label. */
-export function isMuted(id) {
-  return prefsNow().muted[id] === true
-}
-export function toggleMuted(id) {
-  return changeNotify({ mute: { id, on: !isMuted(id) } })
 }

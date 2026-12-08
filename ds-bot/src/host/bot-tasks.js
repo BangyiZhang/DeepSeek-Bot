@@ -1,62 +1,45 @@
-// Background tasks of a Bot (#783).
+// Retired per-Bot background task sub-sessions and live foreground handoff (#2808).
 //
-// Each task is a dedicated Session stored in `bot.tasks[]`, never swapped into
-// `bot.sessionId`. A task keeps a stable `id` across context part switches,
-// runs an explicit lifecycle state machine, delivers all messages through `rt.deliver`
-// (capabilities + inflight durability), integrates with handoff works and IM origins,
-// bubbles approvals to the foreground/mobile/IM, and exposes hooks for v0.4.0 events.
-import { randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { defineTool } from '@deepseek-ai/dsh-tools'
-import { HANDOFF_ACK, HISTORY_TIMEOUT_MS, SOURCE_KIND, STEER_CUT } from './constants.js'
-import { within } from './folders.js'
-import { absoluteLinks } from './links.js'
-import { textOf } from './text.js'
-import { activeTasksOf, isActiveTask, threadCurrentOfPart, threadOfPart } from './threads.js'
-import { output } from './tools.js'
-import { answerSender, cutOffText, turnFailure } from './turns.js'
+// DS Bot returns to the #783 principle: every Bot has one continuous conversation,
+// slow shell commands continue as DSH native background jobs (`backgroundAfterSec`),
+// and parallel work runs across multiple Bots (`delegate_work` queues cleanly when a
+// target Bot is busy rather than spawning hidden `bot-handoff` sub-sessions).
+//
+// This module retains only:
+// 1. Send-admission & flush-barrier idempotency helpers used by `channel.js` and `im/index.js`.
+// 2. Safe startup retirement of legacy active `bot.tasks[]` and `task:*` coordination rows
+//    so teams upgrading from v0.3.9–v0.4.3 never stall or lose historical chat segments.
+// 3. Explicit `bot/unsupported` rejections for retired endpoints (`bot-move-to-background`, etc.).
+import { rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { HISTORY_TIMEOUT_MS, SOURCE_KIND } from './constants.js'
+import { threadCurrentOfPart, threadOfPart } from './threads.js'
 
-const TITLE_MAX = 80
-const BRIEF_KEPT = 500
-const SUMMARY_MAX = 300
-const REPORT_MAX = 4000
-const CONTEXT_FALLBACK_MAX = 4000
-const CONTEXT_FALLBACK_ITEMS = 8
+const TERMINAL_TASK_STATUSES = new Set(['done', 'completed', 'cancelled', 'failed', 'interrupted', 'stopped'])
+const MAX_INSPECTED_SESSIONS = 128
 const MAX_SETTLED_TASKS = 50
+const MAX_ARCHIVED_TASK_FALLBACK = 2000
 
-const oneLine = (text, max) => String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
-const newId = () => `k_${randomBytes(3).toString('hex')}`
-const safeFileName = id => `${String(id).replace(/[^A-Za-z0-9_-]/g, '_')}.txt`
+const retiredError = (message = 'Per-Bot background task sessions have been retired. Queue your message or delegate to another Bot.') =>
+  Object.assign(new Error(message), { code: 'bot/unsupported' })
 
 export function install(rt) {
   const { ctx, state } = rt
-  const reportsDir = join(rt.home, 'task-reports')
-  const settling = new Set()
-  const delivering = new Set()
-  // Message IDs currently being restored to an old foreground Agent (pre-commit failure)
-  // or forwarded onto a newly forked foreground Agent, so `interceptForegroundUserMessage`
-  // never re-intercepts its own writes (including when `backgroundAfterSec === 0`).
-  const skipInterceptIds = new Set()
-  // Message IDs replaced in-place by `inbox.replace()` (e.g. QueueDock Edit); tagged
-  // during `session/event` (`agent/inbox/spliced` with removedCount > 0 && inserted.length > 0)
-  // and consumed immediately on the paired `agent/inbox/inserted` notification.
-  const replacedIds = new Set()
-  // Idle `taskOwners` sessions whose stale user prompt was pulled during `agent/inbox/inserted`:
-  // reject the phantom empty wake that `ReactLoopAgent.send()` still triggers right afterward.
-  const rejectEmptyTaskWake = new Set()
-  // Transfer IDs created and actively handled by this host process so startup
-  // `reconcileTasksAfterRestart()` only replays entries left on disk by a prior crash.
-  const inFlightTransferIds = new Set()
-  // Transfer rpcIds already admitted onto a destination session during this process
-  // (covers the window after `inbox.claim()` removes the item from inbox and before
-  // `step()` appends `user/message` to the session log).
-  const admittedRpcIds = new Map()
-  // In-flight foreground-to-background handoffs per Bot:
-  // botId -> { oldSid, committed, newSid, promise, messages }.
-  const handoffing = new Map()
-  const listeners = new Set()
+  let disposed = false
+  const activeAdmissionWaiters = new Set()
+  const admittedRpcIds = new Map() // sessionId -> Set<rpcId>
+  const admittedLogicalRpcIds = new Map() // ownerKey -> Map<rpcId, { sessionId, durable, durableSessionId, userMessage }>
+  const inspectedSettledSessionRpcIds = new Map() // immutable sessionId -> Map<rpcId, { userMessage: boolean }>
+
+  ctx.effect?.(() => () => {
+    disposed = true
+    for (const finish of [...activeAdmissionWaiters]) finish()
+    stopRetiringTasks()
+    admittedRpcIds.clear()
+    admittedLogicalRpcIds.clear()
+    inspectedSettledSessionRpcIds.clear()
+    archivedTaskSessions.clear()
+  }, 'ds-bot: retired bot-tasks cleanup')
 
   const isLocalCliBot = (bot, session) => {
     const ref = bot?.model ?? bot?.appliedModel ?? rt.cachedDefault?.()
@@ -65,734 +48,39 @@ export function install(rt) {
     return provider !== undefined && rt.isLocalAgentRoute?.(provider) === true
   }
 
-  const onTaskEvent = (listener) => {
-    listeners.add(listener)
-    return () => listeners.delete(listener)
-  }
-  const emitTaskEvent = (type, bot, task, extra = {}) => {
-    const payload = {
-      type,
-      botId: bot.id,
-      ...(task.roomId !== undefined ? { roomId: task.roomId } : {}),
-      taskId: task.id,
-      sessionId: task.sessionId,
-      title: task.title,
-      status: task.status,
-      timestamp: Date.now(),
-      ...extra,
-    }
-    for (const listener of listeners) {
-      try { listener(payload) } catch (error) { rt.warn('ds-bot: task event listener failed: %s', error) }
-    }
+  const isLocalCliSession = (sessionId) => {
+    if (sessionId === undefined) return false
+    const botId = rt.chatOwners.get(sessionId) ?? rt.groupOwners.get(sessionId)?.botId ?? rt.taskOwners?.get(sessionId)?.botId
+    const bot = botId === undefined ? undefined : rt.botOf(botId)
+    const session = ctx.get?.('agents')?.get?.(sessionId)?.session
+    return isLocalCliBot(bot, session)
   }
 
-  const tasksOf = bot => (Array.isArray(bot?.tasks) ? bot.tasks : [])
-  const scopedTasksOf = (bot, roomId) => tasksOf(bot).filter(task => (task?.roomId ?? undefined) === roomId)
-  const findTask = (bot, ref, roomId) => {
-    const key = oneLine(ref, TITLE_MAX)
-    if (key === '') return undefined
-    const list = roomId === null ? tasksOf(bot) : scopedTasksOf(bot, roomId)
-    return list.find(task => task?.id === key) ?? list.filter(task => task?.title === key).at(-1)
-  }
-  const findTaskGlobal = (taskId) => {
-    for (const bot of Object.values(state.bots)) {
-      const task = tasksOf(bot).find(item => item?.id === taskId)
-      if (task !== undefined) return { bot, task }
-    }
+  const logicalOwnerOf = (ref) => {
+    if (ref === undefined) return undefined
+    const taskOwner = rt.taskOwners?.get(ref)
+    if (taskOwner !== undefined) return taskOwner.roomId !== undefined ? { roomId: taskOwner.roomId } : { botId: taskOwner.botId }
+    const botId = rt.chatOwners.get(ref)
+    if (botId !== undefined) return { botId }
+    const groupOwner = rt.groupOwners.get(ref)
+    if (groupOwner !== undefined) return { roomId: groupOwner.roomId }
+    const past = rt.pastOwners?.get(ref)
+    if (past !== undefined) return past.roomId !== undefined ? { roomId: past.roomId } : { botId: past.botId }
+    const bot = rt.botOf(ref)
+    if (bot !== undefined) return { botId: bot.id }
+    const room = rt.roomOf(ref)
+    if (room !== undefined) return { roomId: room.id }
     return undefined
   }
-  const taskBySession = (sessionId) => {
-    const owned = sessionId === undefined ? undefined : rt.taskOwners?.get(sessionId)
-    if (owned === undefined) return undefined
-    const bot = rt.botOf(owned.botId)
-    const task = tasksOf(bot).find(item => item?.id === owned.taskId)
-    return bot === undefined || task === undefined ? undefined : { bot, task }
+
+  const ownerKeyOf = (owner) => {
+    if (owner === undefined) return undefined
+    if (owner.roomId !== undefined) return `room:${owner.roomId}`
+    if (owner.botId !== undefined) return `bot:${owner.botId}`
+    return undefined
   }
 
-  const writeReportFile = (taskId, text) => {
-    if (rt.readOnly?.() !== undefined) return undefined
-    const name = safeFileName(taskId)
-    const target = join(reportsDir, name)
-    const temp = `${target}.${process.pid}.tmp`
-    try {
-      mkdirSync(reportsDir, { recursive: true })
-      writeFileSync(temp, text, 'utf8')
-      renameSync(temp, target)
-      return name
-    } catch (error) {
-      rt.warn('ds-bot: report of task %s not written: %s', taskId, error)
-      try { rmSync(temp, { force: true }) } catch {}
-      return undefined
-    }
-  }
-  const readReportFile = (file) => {
-    if (typeof file !== 'string' || !/^[A-Za-z0-9_-]+\.txt$/.test(file)) return undefined
-    try { return readFileSync(join(reportsDir, file), 'utf8') } catch { return undefined }
-  }
-  const dropReportFile = (file) => {
-    if (typeof file !== 'string' || !/^[A-Za-z0-9_-]+\.txt$/.test(file) || rt.readOnly?.() !== undefined) return
-    try { rmSync(join(reportsDir, file), { force: true }) } catch {}
-  }
-
-  const pruneSettledTasks = (bot) => {
-    const list = tasksOf(bot)
-    const settled = list.filter(task => !isActiveTask(task))
-    if (settled.length <= MAX_SETTLED_TASKS) return
-    const dropCount = settled.length - MAX_SETTLED_TASKS
-    const toDrop = new Set(settled.slice(0, dropCount).map(task => task.id))
-    for (const task of settled.slice(0, dropCount)) {
-      dropReportFile(task.reportFile)
-    }
-    bot.tasks = list.filter(task => !toDrop.has(task.id))
-  }
-
-  // Checks whether any outgoing Bot-to-Bot or group report-back work originated from
-  // this task's thread is still open and waiting for a reply.
-  const hasOpenOutgoingWorks = (bot, task) => {
-    const works = state.works ?? {}
-    for (const work of Object.values(works)) {
-      if (work?.from !== bot.id || work.fromPart === undefined) continue
-      const thread = threadOfPart(bot, work.fromPart)
-      if (thread?.thread === 'task' && thread.taskId === task.id) return true
-    }
-    return false
-  }
-
-  // Builds a bounded recent-context note when the task could not fork directly
-  // (e.g. first turn with no turn/end, different workdir, or local CLI agent).
-  const fallbackContextSummary = (fromSessionId) => {
-    const sourceAgent = ctx.get('agents')?.get(fromSessionId)
-    const events = sourceAgent?.session?.snapshotEvents?.() ?? []
-    if (events.length === 0) return ''
-    const lines = []
-    for (const event of events) {
-      if (event.type === 'user/message') {
-        const text = textOf(event.data?.message?.content ?? event.data?.content ?? []).trim()
-        if (text !== '') lines.push(`User: ${oneLine(text, 500)}`)
-      } else if (event.type === 'assistant/message') {
-        const text = textOf(event.data?.message?.content ?? []).trim()
-        if (text !== '' && text !== HANDOFF_ACK) lines.push(`Assistant: ${oneLine(text, 500)}`)
-      }
-    }
-    if (lines.length === 0) return ''
-    const recent = lines.slice(-CONTEXT_FALLBACK_ITEMS).join('\n')
-    const clipped = recent.length > CONTEXT_FALLBACK_MAX ? `${recent.slice(0, CONTEXT_FALLBACK_MAX)}…` : recent
-    const room = rt.roomOf(rt.groupOwners.get(fromSessionId)?.roomId)
-    const label = room !== undefined ? `group "${room.name}"` : 'your own chat'
-    return `\n\n[Recent context from ${label}]\n${clipped}`
-  }
-
-  const lastReplyOf = (session, workDir) => {
-    const all = session?.snapshotEvents?.() ?? []
-    const inherited = Number.isInteger(session?.inheritedEventCount) && session.inheritedEventCount > 0 ? session.inheritedEventCount : 0
-    const events = inherited > 0 ? all.slice(inherited) : all
-    const lastTurnStart = events.findLastIndex(event => event.type === 'turn/start')
-    const slice = lastTurnStart === -1 ? events : events.slice(lastTurnStart)
-    const folder = rt.sessionFolder?.(session) ?? workDir
-    const replies = []
-    for (const event of slice) {
-      if (event.type !== 'assistant/message') continue
-      const text = textOf(event.data?.message?.content ?? []).trim()
-      if (text !== '') replies.push(folder ? absoluteLinks(text, folder) : text)
-    }
-    return replies.join('\n\n').trim()
-  }
-
-  const statusOf = (task) => {
-    if (task === undefined) return undefined
-    if (!isActiveTask(task)) return task.status
-    if (rt.waitsForApproval?.(task.sessionId)) return 'waiting_approval'
-    const bot = Object.values(state.bots).find(item => tasksOf(item).includes(task))
-    if (bot !== undefined && hasOpenOutgoingWorks(bot, task)) return 'waiting_work'
-    return task.status
-  }
-
-  const taskViewOf = (bot) => tasksOf(bot).map(task => ({
-    id: task.id,
-    title: task.title,
-    status: statusOf(task),
-    sessionId: task.sessionId,
-    ...(task.roomId ? { roomId: task.roomId } : {}),
-    ...(task.origin ? { origin: task.origin } : {}),
-    ...(Array.isArray(task.segments) && task.segments.length > 0 ? { parts: task.segments.map(segment => segment.sessionId) } : {}),
-    startedAt: task.startedAt,
-    updatedAt: task.updatedAt ?? task.startedAt,
-    ...(task.endedAt !== undefined ? { endedAt: task.endedAt } : {}),
-    ...(task.workDir ? { workDir: task.workDir } : {}),
-    ...(task.summary ? { summary: task.summary } : {}),
-    ...(task.error ? { error: task.error } : {}),
-    running: isActiveTask(task) && (rt.live.get(task.sessionId)?.turn !== undefined || (rt.runningJobs?.(task.sessionId)?.length ?? 0) > 0),
-  }))
-
-  // Settles a task into a terminal state (`completed`, `failed`, `stopped`, `interrupted`),
-  // closes any parent handoff sub-work, notifies the foreground chat via `rt.deliver`
-  // (restoring IM origin if captured), and fires `onTaskEvent`.
-  async function settleTask(bot, task, outcome, { text = '', error, notifyForeground = true } = {}) {
-    if (settling.has(task.id) || !isActiveTask(task)) return
-    settling.add(task.id)
-    try {
-      const now = Date.now()
-      task.status = outcome
-      task.updatedAt = now
-      task.endedAt = now
-      if (error !== undefined && error !== '') task.error = oneLine(error, 300)
-
-      const fullText = String(text ?? '').trim()
-      if (fullText !== '') {
-        task.summary = oneLine(fullText, SUMMARY_MAX)
-        if (fullText.length > REPORT_MAX) {
-          const file = writeReportFile(task.id, fullText)
-          if (file !== undefined) task.reportFile = file
-        }
-      }
-
-      // Close child work on the handoff tree before waking the foreground so
-      // `turns.js` knows this branch is settled when the foreground runs next.
-      let parentWork
-      if (task.workId !== undefined) {
-        const resultSummary = outcome === 'completed'
-          ? (fullText || '(completed with no reply text)')
-          : outcome === 'failed'
-            ? `Background task "${task.title}" failed: ${task.error ?? 'model call failed'}`
-            : outcome === 'interrupted'
-              ? `Background task "${task.title}" was interrupted by a restart.`
-              : `Background task "${task.title}" was stopped.`
-        parentWork = rt.closeWork?.(task.workId, `task "${task.title}"`, resultSummary)
-      }
-
-      pruneSettledTasks(bot)
-      await rt.save()
-      emitTaskEvent(`task.${outcome}`, bot, task, {
-        ...(task.summary ? { summary: task.summary } : {}),
-        ...(task.error ? { error: task.error } : {}),
-      })
-
-      // A `bot-handoff` task answers the asking Bot through turns.js/handoffs.js and
-      // never posts a task-report into the user's foreground chat. If the work is still
-      // open (stopped via stopTask or interrupted by restart before turns.js closed it),
-      // answer the asking Bot once here and clear `liveEntry.info` so any ensuing
-      // `turn/end (aborted)` from `agent.cancel()` can never emit a duplicate reply.
-      if (task.origin === 'bot-handoff') {
-        // On `completed`, `turns.js` owns the reply delivery (including async `attachLong`
-        // for >20k replies); only send the fallback notice on non-completed outcomes so we
-        // never race `attachLong` with a false "stopped" reply.
-        if (outcome !== 'completed' && task.exchangeId !== undefined && rt.ownsWork?.(bot.id, task.exchangeId)) {
-          const asker = rt.workAsker?.(task.exchangeId)
-          if (asker !== undefined) {
-            const liveEntry = rt.live.get(task.sessionId)
-            if (liveEntry?.info !== undefined && rt.workOf?.(liveEntry.info) === task.exchangeId) {
-              liveEntry.info = undefined
-            }
-            const notice = outcome === 'interrupted'
-              ? `${bot.name} was interrupted by a restart before it could answer your message.`
-              : outcome === 'failed'
-                ? `${bot.name} could not answer your message: ${task.error ?? 'model call failed'}.`
-                : `${bot.name} was stopped before it could answer your message.`
-            answerSender(rt, task.sessionId, asker, notice)
-          }
-        }
-        return
-      }
-
-      if (!notifyForeground && parentWork === undefined) return
-      let targetSession
-      if (task.roomId !== undefined) {
-        const room = rt.roomOf(task.roomId)
-        if (room === undefined || !room.members.includes(bot.id)) return
-        targetSession = room.sessions?.[bot.id]
-        if (targetSession === undefined) {
-          await rt.reconcileStoppedRoomTask?.(task.roomId, bot.id).catch(() => {})
-          return
-        }
-      } else {
-        // Keep moved-foreground reports targeting the latest foreground chat even if
-        // `task.from` was later moved into a second successive background task.
-        targetSession = task.origin === 'fg-handoff' || threadOfPart(bot, task.from)?.thread === 'task'
-          ? rt.chatOf(bot.id)
-          : (threadCurrentOfPart(bot, task.from) ?? rt.chatOf(bot.id))
-      }
-      let body
-      let note
-      if (outcome === 'completed') {
-        note = `"${task.title}" (${task.id}) finished`
-        body = fullText.length > REPORT_MAX
-          ? `${fullText.slice(0, REPORT_MAX)}…\n[Truncated at ${REPORT_MAX} characters. Call task_read(task: "${task.id}") for the full report.]`
-          : (fullText || '(no reply text)')
-      } else if (outcome === 'failed') {
-        note = `"${task.title}" (${task.id}) failed`
-        body = `This background task failed: ${task.error ?? 'unknown error'}.${fullText ? `\n\nLast output:\n${fullText.slice(0, REPORT_MAX)}` : ''}`
-      } else if (outcome === 'interrupted') {
-        note = `"${task.title}" (${task.id}) interrupted by restart`
-        body = 'DeepSeek Harness restarted while this background task was waiting on an in-memory background command or pending step, so it did not finish. Tell the user or start a new task if needed.'
-      } else {
-        note = `"${task.title}" (${task.id}) stopped`
-        body = task.error ? `Stopped: ${task.error}` : 'This background task was stopped.'
-      }
-
-      try {
-        await rt.deliver({
-          toId: bot.id,
-          sessionId: targetSession,
-          text: body,
-          role: 'task-report',
-          note,
-          taskId: task.id,
-          ...(task.roomId !== undefined ? { roomId: task.roomId } : {}),
-          recordExchange: false,
-          ...(parentWork !== undefined ? { work: parentWork, replyTo: task.workId } : {}),
-        })
-      } catch (error) {
-        if (task.roomId !== undefined) {
-          await rt.reconcileStoppedRoomTask?.(task.roomId, bot.id).catch(() => {})
-        }
-        throw error
-      }
-    } finally {
-      settling.delete(task.id)
-    }
-  }
-
-  // Starts a background task for a Bot from either its foreground own chat or a group member Session.
-  async function startTask(fromSessionId, { title, brief, workdir }, exec) {
-    if (rt.taskOwners?.has(fromSessionId)) {
-      throw Object.assign(new Error('Background tasks cannot start nested background tasks. Finish this task and report back to your chat instead.'), { code: 'bot/invalid' })
-    }
-    const groupOwner = rt.groupOwners.get(fromSessionId)
-    const room = groupOwner === undefined ? undefined : rt.roomOf(groupOwner.roomId)
-    const botId = groupOwner !== undefined ? groupOwner.botId : rt.chatOwners.get(fromSessionId)
-    const bot = botId === undefined ? undefined : rt.botOf(botId)
-    if (bot === undefined || (groupOwner !== undefined && (room === undefined || !room.members.includes(bot.id)))) {
-      throw Object.assign(new Error('Only a Bot\'s own chat or a group chat member can start background tasks.'), { code: 'bot/invalid' })
-    }
-    const name = oneLine(title, TITLE_MAX)
-    const detail = String(brief ?? '').trim()
-    if (name === '' || detail === '') {
-      throw Object.assign(new Error('A task needs both a title and a brief.'), { code: 'bot/invalid' })
-    }
-
-    let resolvedDir
-    if (workdir !== undefined && String(workdir).trim() !== '') {
-      const cleaned = await rt.cleanWorkDir?.(String(workdir).trim())
-      const candidate = cleaned ?? rt.teamFolder?.()
-      if (candidate !== undefined) {
-        if (room?.workDir !== undefined) {
-          const realCandidate = await (rt.real ? rt.real(candidate) : Promise.resolve(resolve(candidate)))
-          const realRoom = await (rt.real ? rt.real(room.workDir) : Promise.resolve(resolve(room.workDir)))
-          if (!within(realCandidate, realRoom)) {
-            throw Object.assign(new Error(`Every member of "${room.name}" works in ${room.workDir} here, so background tasks in this group must stay inside it.`), { code: 'bot/invalid' })
-          }
-        }
-        if (bot.private === true && bot.workDir !== undefined) {
-          const realCandidate = await (rt.real ? rt.real(candidate) : Promise.resolve(resolve(candidate)))
-          const realOwn = await (rt.real ? rt.real(bot.workDir) : Promise.resolve(resolve(bot.workDir)))
-          if (!within(realCandidate, realOwn)) {
-            throw Object.assign(new Error(`${bot.name} is a private Bot and its background tasks must stay inside ${bot.workDir}.`), { code: 'bot/invalid' })
-          }
-        }
-      }
-      if (cleaned !== undefined) {
-        if (await rt.inData?.(cleaned)) {
-          throw Object.assign(new Error('A task cannot work inside the DSH or DS Bot data folder.'), { code: 'bot/invalid' })
-        }
-        const clash = await rt.privateClash?.(cleaned, { except: bot.id })
-        if (clash !== undefined) {
-          throw Object.assign(new Error(`${cleaned} is in or around the folder of ${clash.name}, a private Bot, so this task cannot work there.`), { code: 'bot/invalid' })
-        }
-        if (exec !== undefined && typeof rt.approveFolder === 'function') {
-          await rt.approveFolder(exec, {
-            path: cleaned,
-            sessions: [fromSessionId],
-            who: { en: `${bot.name}'s background task`, zh: `${bot.name} 的后台任务` },
-          })
-        }
-        resolvedDir = cleaned
-      } else {
-        resolvedDir = null
-      }
-    }
-
-    const id = newId()
-    const now = Date.now()
-    const imOrigin = room !== undefined ? rt.captureImOrigin?.(rt.sessionOfRoom(room)) : rt.captureImOrigin?.(fromSessionId)
-    // Link into the DM handoff tree when a foreground DM turn is answering another Bot.
-    // Group tasks participate in group dispatch batches via `hasRoomTasks` instead.
-    const liveEntry = rt.live.get(fromSessionId)
-    const parentWork = room === undefined ? rt.workOf?.(liveEntry?.info) : undefined
-    const linkWork = parentWork !== undefined && rt.ownsWork?.(bot.id, parentWork)
-    const taskWorkId = linkWork ? `task:${id}` : undefined
-
-    const baseTask = {
-      id,
-      title: name,
-      brief: oneLine(detail, BRIEF_KEPT),
-      from: fromSessionId,
-      status: 'running',
-      startedAt: now,
-      updatedAt: now,
-      ...(room !== undefined ? { roomId: room.id } : {}),
-      ...(taskWorkId !== undefined ? { workId: taskWorkId, parentWorkId: parentWork } : {}),
-      ...(imOrigin !== undefined ? { imOrigin } : {}),
-    }
-
-    const { sessionId, forked, task } = await rt.openTaskPart(bot, fromSessionId, baseTask, { workDir: resolvedDir })
-    if (taskWorkId !== undefined) {
-      rt.openWork?.(taskWorkId, { from: bot.id, parent: parentWork, name: `task "${name}"`, child: id })
-    }
-    if (room !== undefined) rt.workRoomTurn?.(fromSessionId, 'task')
-
-    const isLocal = isLocalCliBot(bot, ctx.get('agents')?.get(fromSessionId)?.session)
-    const contextNote = forked ? '' : fallbackContextSummary(fromSessionId)
-    const localNote = isLocal ? '\nNote: You are running in a separate local CLI session that does not share in-memory state with the foreground chat.' : ''
-    const dirNote = resolvedDir ? `\nWorking directory: ${resolvedDir}` : ''
-    const reportDest = room !== undefined ? `your session in group "${room.name}"` : 'your own chat'
-    const prompt = `${detail}${dirNote}${localNote}${contextNote}\n\nDo this work here. The user does not chat directly in this task session; do not call ask_user, show_view, request_secret, or task_* tools. When you finish, your final reply is sent back to ${reportDest}, so make it complete and self-contained.`
-
-    try {
-      await rt.deliver({
-        toId: bot.id,
-        sessionId,
-        text: prompt,
-        role: 'task',
-        note: `"${name}" (${id})`,
-        taskId: id,
-        recordExchange: false,
-      })
-    } catch (error) {
-      await settleTask(bot, task, 'failed', { error: error?.message ?? String(error), notifyForeground: false })
-      throw error
-    }
-
-    emitTaskEvent('task.started', bot, task)
-    return { ...task, sessionId, forked }
-  }
-
-  async function stopTask(bot, task, reason = 'stopped', { notifyForeground = false } = {}) {
-    if (bot === undefined || task === undefined) return false
-    const wasActive = isActiveTask(task)
-    const sessionId = task.sessionId
-    try {
-      if (wasActive) {
-        // Mark stopped and save before cancelling so the ensuing turn/end never
-        // misclassifies the cancellation as a completed task.
-        await settleTask(bot, task, 'stopped', { error: reason, notifyForeground })
-      }
-    } finally {
-      // Always cancel approvals, shell jobs, and the running agent even if saving or
-      // foreground delivery failed (e.g. disk full).
-      rt.cancelApprovals?.(sessionId)
-      const jobs = ctx.get?.('jobs')
-      for (const job of rt.runningJobs?.(sessionId) ?? []) {
-        try { jobs?.kill(job.id, sessionId, reason) } catch { /* already ended */ }
-      }
-      ctx.get('agents')?.get(sessionId)?.cancel({ kind: 'hook', reason: 'ds-bot: task stopped' })
-    }
-    return wasActive
-  }
-
-  async function stopAllTasksOfBot(bot, reason = 'stopped') {
-    const rooms = new Set()
-    for (const task of activeTasksOf(bot)) {
-      if (task.roomId !== undefined) rooms.add(task.roomId)
-      await stopTask(bot, task, reason, { notifyForeground: false })
-    }
-    for (const roomId of rooms) {
-      await rt.reconcileStoppedRoomTask?.(roomId, bot.id)
-        .catch(error => rt.warn('ds-bot: reconciling stopped group task for %s in %s failed: %s', bot.name, roomId, error))
-    }
-  }
-
-  // Stable-ID direct delivery for task_send and v0.4.0 event-driven subscriptions.
-  async function deliverToTask(taskId, { text, role = 'task-followup', note, steer = true } = {}) {
-    const found = findTaskGlobal(taskId)
-    if (found === undefined) throw Object.assign(new Error(`Unknown task ${taskId}`), { code: 'bot/not-found' })
-    const { bot, task } = found
-    if (!isActiveTask(task) || settling.has(task.id)) {
-      throw Object.assign(new Error(`Task "${task.title}" is ${task.status} and cannot receive messages.`), { code: 'bot/invalid' })
-    }
-    delivering.add(task.id)
-    try {
-      task.status = 'running'
-      task.updatedAt = Date.now()
-      await rt.save()
-      if (!isActiveTask(task) || settling.has(task.id)) {
-        throw Object.assign(new Error(`Task "${task.title}" is ${task.status} and cannot receive messages.`), { code: 'bot/invalid' })
-      }
-      await rt.deliver({
-        toId: bot.id,
-        sessionId: task.sessionId,
-        text: String(text ?? ''),
-        role,
-        note: note ?? `"${task.title}" (${task.id})`,
-        taskId: task.id,
-        steer,
-        recordExchange: false,
-      })
-      return { botId: bot.id, taskId: task.id, sessionId: task.sessionId }
-    } finally {
-      delivering.delete(task.id)
-    }
-  }
-
-  // Cleanup reports when a Bot is deleted.
-  const forgetBotTasks = (bot) => {
-    for (const task of tasksOf(bot)) {
-      rt.cancelApprovals?.(task.sessionId)
-      dropReportFile(task.reportFile)
-    }
-  }
-
-  const hasInboxInput = agent => Boolean(agent?.inbox?.nextStep?.length || agent?.inbox?.nextTurn?.length)
-
-  // Settles a task whose turn ended while the plugin was reloading (durable log).
-  async function reconcileEndedTask(sessionId, ended) {
-    if (rt.readOnly?.() !== undefined) return false
-    const found = taskBySession(sessionId)
-    if (found === undefined || !isActiveTask(found.task)) return false
-    const { bot, task } = found
-    const reason = ended?.reason
-    if (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed') return false
-    if (reason?.kind === 'blocked') return false
-    const inspect = ctx.sessionController?.inspect
-    const seen = typeof inspect === 'function' ? await inspect(sessionId, AbortSignal.timeout(HISTORY_TIMEOUT_MS)).catch(() => undefined) : undefined
-    const events = Array.isArray(seen?.events) ? seen.events : []
-    const lastStart = events.findLastIndex(event => event?.type === 'turn/start')
-    const slice = lastStart === -1 ? events : events.slice(lastStart)
-    const folder = task.workDir !== undefined ? (task.workDir ?? rt.teamFolder?.()) : rt.workDirOf?.({ botId: bot.id, ...(task.roomId ? { roomId: task.roomId } : {}) })
-    const said = slice
-      .filter(event => event?.type === 'assistant/message')
-      .map(event => textOf(event.data?.message?.content ?? []).trim())
-      .filter(Boolean)
-      .map(text => (folder ? absoluteLinks(text, folder) : text))
-      .join('\n\n')
-      .trim()
-    const failure = reason?.kind === 'error' ? turnFailure(reason.error) : undefined
-    if (reason?.kind !== 'error' && reason?.kind !== 'aborted') {
-      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
-      // A child work can already be closed while its reply still waits for replay.
-      if (hasInboxInput(agent) || rt.unreadOf?.(sessionId)?.length > 0) return false
-    }
-    await handleTurnEnd(bot, task, reason, failure, said)
-    return true
-  }
-
-  // Reconciles active tasks after a host restart:
-  //  - tasks still running, resumed, resent, switching parts, or holding queued inbox items stay active;
-  //  - tasks waiting on outgoing Bot/group works keep waiting;
-  //  - tasks that were idle waiting on in-memory shell jobs or dropped approvals
-  //    are marked `interrupted` and reported to the foreground (no zombie tasks).
-  async function reconcileTasksAfterRestart(keepSessions = new Set()) {
-    if (rt.readOnly?.() !== undefined) return
-    const keep = keepSessions instanceof Set ? keepSessions : new Set(Object.keys(keepSessions ?? {}))
-    for (const bot of Object.values(state.bots)) {
-      for (const task of activeTasksOf(bot)) {
-        const sid = task.sessionId
-        if (keep.has(sid)) continue
-        if (rt.live.get(sid)?.turn !== undefined) continue
-        if (state.switching?.[sid] !== undefined || rt.isSwitchingPart?.(sid)) continue
-        if ((rt.runningJobs?.(sid)?.length ?? 0) > 0) continue
-        if ((rt.unreadOf?.(sid)?.length ?? 0) > 0) continue
-        const agent = await rt.resolveAgent(sid).catch(() => undefined)
-        if (agent?.status === 'running' || hasInboxInput(agent)) continue
-        if (hasOpenOutgoingWorks(bot, task)) {
-          if (task.status !== 'waiting_work') {
-            task.status = 'waiting_work'
-            task.updatedAt = Date.now()
-            await rt.save()
-          }
-          continue
-        }
-        await settleTask(bot, task, 'interrupted', { notifyForeground: true })
-      }
-    }
-    // Replay any foreground handoff inputs left on disk by a prior host crash/restart.
-    // Skip transfers actively owned by this process; if a Bot is mid-handoff, wait for
-    // that handoff to settle before re-checking and replaying onto the new foreground.
-    if (Array.isArray(state.pendingHandoffInputs) && state.pendingHandoffInputs.length > 0) {
-      const valid = state.pendingHandoffInputs.filter(entry => entry !== null && typeof entry === 'object')
-      if (valid.length !== state.pendingHandoffInputs.length) {
-        if (valid.length === 0) delete state.pendingHandoffInputs
-        else state.pendingHandoffInputs = valid
-        await rt.save().catch(() => {})
-      }
-      const pending = [...valid]
-      const stillPending = id => Array.isArray(state.pendingHandoffInputs)
-        && state.pendingHandoffInputs.some(item => item?.id === id)
-      for (const entry of pending) {
-        const id = (entry.id ??= entry.source?.rpcId ?? newId())
-        if (!stillPending(id)) continue
-        if (inFlightTransferIds.has(id)) continue
-        inFlightTransferIds.add(id)
-        try {
-          const movedSids = new Set()
-          while (entry.botId !== undefined && handoffing.has(entry.botId)) {
-            const active = handoffing.get(entry.botId)
-            if (active?.oldSid !== undefined) movedSids.add(active.oldSid)
-            await active?.promise?.catch(() => {})
-          }
-          if (!stillPending(id)) continue
-          let targetSid
-          let label
-          let bot
-          if (entry.roomId !== undefined) {
-            const room = rt.roomOf(entry.roomId)
-            targetSid = room === undefined ? undefined : rt.sessionOfRoom(room)
-            label = room?.name
-          } else if (entry.botId !== undefined) {
-            bot = rt.botOf(entry.botId)
-            targetSid = bot === undefined ? undefined : rt.chatOf(bot.id)
-            label = bot?.name
-            for (const task of bot?.tasks ?? []) {
-              if (task?.origin !== 'fg-handoff') continue
-              if (task.sessionId !== undefined) movedSids.add(task.sessionId)
-              for (const seg of task.segments ?? []) {
-                if (seg?.sessionId !== undefined) movedSids.add(seg.sessionId)
-              }
-            }
-          }
-          if (targetSid === undefined || rt.taskOwners?.has(targetSid)) {
-            await clearPendingTransfers([id])
-            continue
-          }
-          let admittedElsewhere = false
-          for (const sid of movedSids) {
-            if (sid === targetSid) continue
-            const movedAgent = ctx.get('agents')?.get(sid) ?? await rt.resolveAgent(sid).catch(() => undefined)
-            if (isAdmittedOn(movedAgent, id) || (entry.source?.rpcId !== undefined && isAdmittedOn(movedAgent, entry.source.rpcId))) {
-              admittedElsewhere = true
-              break
-            }
-          }
-          if (admittedElsewhere) {
-            await clearPendingTransfers([id])
-            continue
-          }
-          await forwardPulledMessages(targetSid, [{
-            msg: { id, content: entry.content, source: entry.source },
-            transferId: id,
-          }], label)
-        } finally {
-          inFlightTransferIds.delete(id)
-        }
-      }
-    }
-  }
-
-  // Approval state bridge: mark task as waiting_approval while an approval card is open.
-  const offApproval = rt.onApproval?.((kind, data) => {
-    if (data?.taskId === undefined) return
-    const found = findTaskGlobal(data.taskId)
-    if (found === undefined || !isActiveTask(found.task)) return
-    const { bot, task } = found
-    if (kind === 'open') {
-      task.status = 'waiting_approval'
-      task.updatedAt = Date.now()
-      void rt.save().catch(() => {})
-      emitTaskEvent('task.waiting_approval', bot, task, { approvalId: data.id, tool: data.tool })
-    } else if (kind === 'settled' && task.status === 'waiting_approval') {
-      task.status = 'running'
-      task.updatedAt = Date.now()
-      void rt.save().catch(() => {})
-      emitTaskEvent('task.resumed', bot, task, { approvalId: data.id, outcome: data.outcome })
-    }
-  })
-  ctx.effect?.(() => () => { offApproval?.() }, 'ds-bot: bot-tasks approval bridge')
-
-  // Determines whether a Bot's foreground chat is busy enough to move its running turn
-  // intact into `bot.tasks[]` (or spawn a peer-Bot background task) rather than doing
-  // a fast mid-model steer cut. Disabled for local CLI agents in v1.
-  function shouldMoveForeground(bot, sessionId) {
-    if (bot === undefined || sessionId === undefined || rt.readOnly?.() !== undefined) return false
-    if (sessionId !== rt.chatOf(bot.id)) return false
-    if (rt.groupOwners.has(sessionId) || rt.taskOwners?.has(sessionId)) return false
-    if (rt.isSwitchingPart?.(sessionId)) return false
-    const session = ctx.get('agents')?.get(sessionId)?.session
-    if (isLocalCliBot(bot, session)) return false
-    if (handoffing.get(bot.id)?.oldSid === sessionId) return true
-    const entry = rt.live.get(sessionId)
-    if (entry?.turn === undefined || entry.cut !== undefined) return false
-    if ((entry.toolCount ?? 0) > 0 || (entry.calls?.size ?? 0) > 0) return true
-    if ((rt.runningJobs?.(sessionId)?.length ?? 0) > 0) return true
-    const waitMs = rt.backgroundWaitMs?.() ?? 5000
-    return typeof entry.since === 'number' && Date.now() - entry.since >= waitMs
-  }
-
-  // Derives a short human-readable task title from the currently running foreground turn,
-  // preferring `source.kind === 'user'` messages inside the current turn.
-  const titleFromRunningTurn = (session, entry) => {
-    const events = session?.snapshotEvents?.() ?? []
-    const lastStart = events.findLastIndex(ev => ev.type === 'turn/start')
-    const currentTurn = lastStart === -1 ? events : events.slice(lastStart)
-    const extract = (ev) => textOf(ev?.data?.message?.content ?? ev?.data?.content ?? '')
-      .replace(/^\[[^\r\n]*\]\r?\n?/, '')
-      .trim()
-    for (let i = currentTurn.length - 1; i >= 0; i -= 1) {
-      const ev = currentTurn[i]
-      if (ev?.type === 'user/message' && ev.data?.source?.kind === 'user') {
-        const raw = extract(ev)
-        if (raw !== '') return oneLine(raw, TITLE_MAX)
-      }
-    }
-    for (let i = currentTurn.length - 1; i >= 0; i -= 1) {
-      const ev = currentTurn[i]
-      if (ev?.type !== 'user/message') continue
-      if (ev.data?.source?.kind === SOURCE_KIND && ev.data.source.role === 'task-handoff') continue
-      const raw = extract(ev)
-      if (raw !== '') return oneLine(raw, TITLE_MAX)
-    }
-    if (lastStart > 0) {
-      for (let i = lastStart - 1; i >= 0; i -= 1) {
-        const ev = events[i]
-        if (ev?.type === 'user/message' && ev.data?.source?.kind === 'user') {
-          const raw = extract(ev)
-          if (raw !== '') return oneLine(raw, TITLE_MAX)
-        }
-      }
-    }
-    if (entry?.info?.senderName) return oneLine(`Request from ${entry.info.senderName}`, TITLE_MAX)
-    return 'Background task'
-  }
-
-  const transferIdOf = (item) => {
-    if (item.transferId === undefined) {
-      item.transferId = item.msg?.source?.rpcId ?? item.msg?.id ?? newId()
-    }
-    return item.transferId
-  }
-
-  const recordPendingTransfers = (items, owner) => {
-    if (rt.readOnly?.() !== undefined || items.length === 0) return
-    const list = Array.isArray(state.pendingHandoffInputs) ? state.pendingHandoffInputs : (state.pendingHandoffInputs = [])
-    let added = false
-    for (const item of items) {
-      const id = transferIdOf(item)
-      inFlightTransferIds.add(id)
-      if (list.some(entry => entry?.id === id)) continue
-      list.push({
-        id,
-        ...(owner?.botId !== undefined ? { botId: owner.botId } : {}),
-        ...(owner?.roomId !== undefined ? { roomId: owner.roomId } : {}),
-        content: item.msg.content,
-        source: item.msg.source,
-        at: Date.now(),
-      })
-      added = true
-    }
-    if (added) void rt.save().catch(() => {})
-  }
-
-  const clearPendingTransfers = async (ids) => {
-    const drop = new Set(ids.filter(id => id !== undefined))
-    for (const id of drop) inFlightTransferIds.delete(id)
-    if (rt.readOnly?.() !== undefined || !Array.isArray(state.pendingHandoffInputs)) return
-    if (drop.size === 0) return
-    const next = state.pendingHandoffInputs.filter(entry => !drop.has(entry?.id))
-    if (next.length === state.pendingHandoffInputs.length) return
-    if (next.length === 0) delete state.pendingHandoffInputs
-    else state.pendingHandoffInputs = next
-    await rt.save().catch(() => {})
-  }
-
-  const noteAdmittedRpc = (sessionId, rpcId) => {
+  const noteSessionAdmittedRpc = (sessionId, rpcId) => {
     if (sessionId === undefined || rpcId === undefined) return
     let set = admittedRpcIds.get(sessionId)
     if (set === undefined) {
@@ -800,646 +88,1012 @@ export function install(rt) {
       admittedRpcIds.set(sessionId, set)
     }
     set.add(rpcId)
-    if (set.size > 200) set.delete(set.values().next().value)
+    if (set.size > 400) set.delete(set.values().next().value)
+  }
+
+  const noteLogicalAdmittedRpc = (sessionId, rpcId, { durable = false, userMessage = false } = {}) => {
+    if (rpcId === undefined) return
+    const ownerKey = ownerKeyOf(logicalOwnerOf(sessionId))
+    if (ownerKey === undefined) return
+    let logical = admittedLogicalRpcIds.get(ownerKey)
+    if (logical === undefined) {
+      logical = new Map()
+      admittedLogicalRpcIds.set(ownerKey, logical)
+    }
+    const prev = logical.get(rpcId)
+    logical.delete(rpcId)
+    let nextDurable = prev?.durable === true
+    let nextDurableSessionId = prev?.durableSessionId
+    let nextUserMessage = prev?.userMessage === true
+    if (prev?.durable === true && prev?.userMessage === true) {
+      // An append-only user/message durability proof stays permanently valid across switches.
+      nextDurable = true
+      nextUserMessage = true
+      nextDurableSessionId = prev.durableSessionId ?? prev.sessionId
+    } else if (durable === true) {
+      nextDurable = true
+      nextDurableSessionId = sessionId ?? prev?.durableSessionId ?? prev?.sessionId
+      nextUserMessage = userMessage === true
+    }
+    logical.set(rpcId, {
+      sessionId: sessionId ?? prev?.sessionId,
+      durable: nextDurable,
+      durableSessionId: nextDurableSessionId,
+      userMessage: nextUserMessage,
+    })
+    if (logical.size > 400) logical.delete(logical.keys().next().value)
+  }
+
+  const noteAdmittedRpc = (sessionId, rpcId, opts) => {
+    noteSessionAdmittedRpc(sessionId, rpcId)
+    noteLogicalAdmittedRpc(sessionId, rpcId, opts)
+  }
+
+  const noteSendPrompted = (sessionId, rpcId) => {
+    if (sessionId === undefined || rpcId === undefined) return
+    noteLogicalAdmittedRpc(sessionId, rpcId)
+    noteSessionAdmittedRpc(sessionId, rpcId)
+  }
+
+  // One pass over an event log that separates two fundamentally different kinds of
+  // admission evidence: ids recorded as an append-only `user/message` (a turn that
+  // actually started; it stays on that part's transcript forever) versus ids still
+  // pending in the replayed inbox (durable input, but only consumable while the part
+  // is live — a retired part never runs again, so a pending inbox entry stranded
+  // there is no proof the owning conversation durably has the message).
+  const classifyAdmittedEvidence = (events) => {
+    const admitted = new Set()
+    const userMessages = new Set()
+    if (!Array.isArray(events)) return { admitted, userMessages }
+    const pending = { 'next-turn': [], 'next-step': [] }
+    for (const ev of events) {
+      if (ev?.type === 'user/message') {
+        for (const id of [ev.data?.id, ev.data?.message?.id, ev.data?.source?.rpcId]) {
+          if (id !== undefined) {
+            admitted.add(id)
+            userMessages.add(id)
+          }
+        }
+      } else if (ev?.type === 'agent/inbox/spliced' && ev.data) {
+        const inbox = pending[ev.data.target]
+        if (inbox !== undefined) {
+          const start = ev.data.start
+          const removedCount = ev.data.removedCount ?? 0
+          const inserted = Array.isArray(ev.data.inserted) ? ev.data.inserted : []
+          if (Number.isSafeInteger(start) && start >= 0 && start <= inbox.length
+            && Number.isSafeInteger(removedCount) && removedCount >= 0 && start + removedCount <= inbox.length) {
+            inbox.splice(start, removedCount, ...inserted)
+          }
+        }
+      }
+    }
+    for (const list of [pending['next-turn'], pending['next-step']]) {
+      for (const msg of list) {
+        if (msg?.id !== undefined) admitted.add(msg.id)
+        if (msg?.source?.rpcId !== undefined) admitted.add(msg.source.rpcId)
+      }
+    }
+    return { admitted, userMessages }
+  }
+
+  const collectAdmittedIdsFromEvents = (events, claimed) => {
+    if (claimed === undefined) return classifyAdmittedEvidence(events).admitted
+    const found = new Set()
+    if (!Array.isArray(events)) return found
+    const pending = { 'next-turn': [], 'next-step': [] }
+    for (const ev of events) {
+      if (ev?.type === 'turn/end') claimed.clear()
+      if (ev?.type === 'user/message') {
+        if (ev.data?.id !== undefined) found.add(ev.data.id)
+        if (ev.data?.message?.id !== undefined) found.add(ev.data.message.id)
+        if (ev.data?.source?.rpcId !== undefined) found.add(ev.data.source.rpcId)
+      } else if (ev?.type === 'agent/inbox/spliced' && ev.data) {
+        const inbox = pending[ev.data.target]
+        if (inbox !== undefined) {
+          const start = ev.data.start
+          const removedCount = ev.data.removedCount ?? 0
+          const inserted = Array.isArray(ev.data.inserted) ? ev.data.inserted : []
+          if (Number.isSafeInteger(start) && start >= 0 && start <= inbox.length
+            && Number.isSafeInteger(removedCount) && removedCount >= 0 && start + removedCount <= inbox.length) {
+            const removed = inbox.splice(start, removedCount, ...inserted)
+            if (inserted.length === 0 && ev.data.outcome !== 'canceled') {
+              for (const msg of removed) {
+                claimed.add(msg?.id)
+                claimed.add(msg?.source?.rpcId)
+              }
+            }
+          }
+        }
+      }
+    }
+    for (const list of [pending['next-turn'], pending['next-step']]) {
+      for (const msg of list) {
+        if (msg?.id !== undefined) found.add(msg.id)
+        if (msg?.source?.rpcId !== undefined) found.add(msg.source.rpcId)
+      }
+    }
+    return found
+  }
+
+  // The session a send to `ref` would reach now, mirroring `channel.js`:
+  // an earlier part of a thread resolves to that thread's live part.
+  const sendTargetOf = (ref) => {
+    const past = rt.pastOwners.get(ref)
+    const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+    const ownTarget = (() => {
+      if (rt.botOf(ref)) return rt.chatOf(ref)
+      const taskOwner = rt.taskOwners?.get(ref)
+      if (taskOwner !== undefined) {
+        if (taskOwner.roomId !== undefined) {
+          const ownerRoom = rt.roomOf(taskOwner.roomId)
+          return ownerRoom === undefined ? undefined : rt.sessionOfRoom(ownerRoom)
+        }
+        return rt.chatOf(taskOwner.botId)
+      }
+      if (past !== undefined && past.roomId === undefined) {
+        const bot = rt.botOf(past.botId)
+        if (threadOfPart(bot, ref)?.thread === 'task') return rt.chatOf(past.botId)
+        return threadCurrentOfPart(bot, ref) ?? rt.chatOf(past.botId)
+      }
+      return undefined
+    })()
+    return ownTarget ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
+  }
+
+  // A part superseded by a newer one: it is recorded as a past part of its owner
+  // and the owner's live target no longer is this session. Its pending inbox can
+  // never be consumed again, so unconsumed inbox evidence on it must be confirmed
+  // on the replacement part instead of being trusted as durable.
+  const isSupersededPart = (sid) => {
+    if (rt.pastOwners?.has?.(sid) !== true) return false
+    if (rt.isBotSession?.(sid) === true || rt.roomOwners?.has?.(sid) === true) return false
+    const current = sendTargetOf(sid)
+    return typeof current === 'string' && current !== '' && current !== sid
+  }
+
+  const hasSessionAdmission = (agent, ...ids) => {
+    const candidates = new Set(ids.filter(id => id !== undefined))
+    if (agent === undefined || candidates.size === 0) return false
+    for (const list of [agent.inbox?.nextStep ?? [], agent.inbox?.nextTurn ?? []]) {
+      if (list.some(msg => candidates.has(msg?.id) || candidates.has(msg?.source?.rpcId))) return true
+    }
+    const admitted = collectAdmittedIdsFromEvents(agent.session?.snapshotEvents?.())
+    return [...candidates].some(id => admitted.has(id))
   }
 
   const isAdmittedOn = (agent, rpcId) => {
     if (rpcId === undefined || agent === undefined) return false
     const sid = agent.id ?? agent.session?.id
-    if (sid !== undefined && admittedRpcIds.get(sid)?.has(rpcId)) return true
-    for (const list of [agent.inbox?.nextStep ?? [], agent.inbox?.nextTurn ?? []]) {
-      if (list.some(msg => msg?.source?.rpcId === rpcId)) return true
-    }
-    for (const ev of agent.session?.snapshotEvents?.() ?? []) {
-      if (ev?.type === 'user/message' && ev.data?.source?.rpcId === rpcId) return true
-    }
-    return false
+    return admittedRpcIds.get(sid)?.has(rpcId) === true || hasSessionAdmission(agent, rpcId)
   }
 
-  // Pulls earlier pending user-authored messages in FIFO order (next-step before
-  // next-turn, matching DSH claim order) so queued foreground prompts travel with
-  // a foreground handoff instead of being stranded on the background task.
-  const pullPendingUserMessages = (agent, excludeId) => {
-    if (agent?.inbox?.remove === undefined) return []
-    const pending = [
-      ...(agent.inbox.nextStep ?? []).map(msg => ({ msg, target: 'next-step' })),
-      ...(agent.inbox.nextTurn ?? []).map(msg => ({ msg, target: 'next-turn' })),
-    ].filter(item => item.msg?.source?.kind === 'user'
-      && item.msg.id !== excludeId
-      && !skipInterceptIds.has(item.msg.id))
-    const pulled = []
-    for (const item of pending) {
-      if (agent.inbox.remove(item.msg.id)) pulled.push({ msg: item.msg, target: item.target, oldAgent: agent })
-    }
-    return pulled
+  const isClaimedInTurn = (agent, id) => {
+    if (id === undefined || agent?.status !== 'running') return false
+    const claimed = new Set()
+    const admitted = collectAdmittedIdsFromEvents(agent.session?.snapshotEvents?.(), claimed)
+    return claimed.has(id) && !admitted.has(id)
   }
 
-  // Restores pulled user messages back to their original Agent (pre-commit failure only)
-  // without triggering `interceptForegroundUserMessage`, waking an idle Agent if needed.
-  const restorePulledMessages = (items) => {
-    const ids = []
-    for (const item of items) {
-      if (item.transferId !== undefined) ids.push(item.transferId)
-      const key = item.msg?.id
-      if (key !== undefined) skipInterceptIds.add(key)
-      try {
-        if (typeof item.oldAgent?.send === 'function') item.oldAgent.send(item.msg, item.target, true)
-        else item.oldAgent?.followup?.(item.msg)
-      } catch {}
-      finally {
-        if (key !== undefined) skipInterceptIds.delete(key)
+  const waitForClaimedAdmission = (sessionId, agent, requestId, holdsRequest, timeoutMs = 5000) => {
+    if (holdsRequest()) return Promise.resolve(true)
+    if (disposed || !isClaimedInTurn(agent, requestId)) return Promise.resolve(false)
+    if (typeof ctx.on !== 'function') return Promise.resolve(false)
+    return new Promise((resolve) => {
+      let settled = false
+      let offEvent
+      let offDisposed
+      const finish = (ok) => {
+        if (settled) return
+        settled = true
+        activeAdmissionWaiters.delete(onHostDispose)
+        clearTimeout(timer)
+        offEvent?.()
+        offDisposed?.()
+        resolve(ok)
       }
-    }
-    if (ids.length > 0) void clearPendingTransfers(ids)
-  }
-
-  // Delivers pulled user messages onto a target foreground Session, retrying transient
-  // destination failures without duplicating already-admitted items.
-  const forwardPulledMessages = async (targetSid, items, botName) => {
-    if (items.length === 0) return
-    let nextIndex = 0
-    const delays = [50, 250]
-    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
-      try {
-        await rt.ensureCapabilities(targetSid)
-        const freshAgent = await rt.resolveAgent(targetSid)
-        while (nextIndex < items.length) {
-          const item = items[nextIndex]
-          const rpcId = item.transferId ?? item.msg?.source?.rpcId
-          if (rpcId === undefined || !isAdmittedOn(freshAgent, rpcId)) {
-            const baseSource = item.msg.source ?? { kind: 'user' }
-            const source = baseSource.rpcId !== undefined || rpcId === undefined
-              ? baseSource
-              : { ...baseSource, rpcId }
-            const forwarded = createUserMessage({ content: item.msg.content, source })
-            skipInterceptIds.add(forwarded.id)
-            try {
-              freshAgent.followup(forwarded)
-              noteAdmittedRpc(targetSid, rpcId)
-            } finally {
-              skipInterceptIds.delete(forwarded.id)
-            }
-          }
-          nextIndex += 1
-        }
-        await ctx.sessions.flush(freshAgent.session)
-        await clearPendingTransfers(items.map(item => item.transferId))
-        return
-      } catch (error) {
-        if (attempt < delays.length) {
-          await new Promise(resolve => setTimeout(resolve, delays[attempt]))
-          continue
-        }
-        for (const item of items) {
-          if (item.transferId !== undefined) inFlightTransferIds.delete(item.transferId)
-        }
-        rt.warn('ds-bot: forwarding queued input to new foreground %s for %s failed: %s', targetSid, botName ?? '?', error)
+      const onHostDispose = () => finish(holdsRequest())
+      const check = () => {
+        if (holdsRequest()) return finish(true)
+        if (disposed || !isClaimedInTurn(agent, requestId)) return finish(false)
       }
-    }
-  }
-
-  // Moves a busy foreground Session intact into `bot.tasks[]`, forks a fresh foreground
-  // Session from the pre-turn completed boundary, updates `bot.sessionId`, drains any
-  // concurrent intercepted Desktop/Web messages onto the new foreground, and returns
-  // the new foreground sessionId. Serialized per Bot so rapid messages share one handoff.
-  async function handoffForeground(bot, oldSid, initialMessages = []) {
-    const existing = handoffing.get(bot.id)
-    if (existing !== undefined && existing.oldSid === oldSid) {
-      if (initialMessages.length > 0) {
-        recordPendingTransfers(initialMessages, { botId: bot.id })
-        if (existing.committed && existing.newSid !== undefined) {
-          void forwardPulledMessages(existing.newSid, initialMessages, bot.name)
-        } else {
-          existing.messages.push(...initialMessages)
-        }
-      }
-      return existing.promise
-    }
-    const entry = rt.live.get(oldSid)
-    const oldAgent = ctx.get('agents')?.get(oldSid)
-    const earlier = pullPendingUserMessages(oldAgent)
-    const seededMessages = [...earlier, ...initialMessages]
-    recordPendingTransfers(seededMessages, { botId: bot.id })
-    const info = entry?.info
-    const activeWork = rt.workOf?.(info)
-    const isBotHandoff = (info?.role === 'request' && info.audience !== 'user')
-      || (activeWork !== undefined && rt.ownsWork?.(bot.id, activeWork))
-    const origin = isBotHandoff ? 'bot-handoff' : 'fg-handoff'
-    const title = titleFromRunningTurn(oldAgent?.session, entry)
-    const startSeq = (() => {
-      const events = oldAgent?.session?.snapshotEvents?.() ?? []
-      if (events.length === 0) return 0
-      const lastStart = events.findLastIndex(ev => ev?.type === 'turn/start')
-      const boundary = lastStart >= 0 ? lastStart : events.length
-      for (let i = boundary - 1; i >= 0; i -= 1) {
-        if (events[i]?.type === 'turn/end') {
-          return Number.isInteger(events[i].seq) ? events[i].seq + 1 : i + 1
-        }
-      }
-      return 0
-    })()
-    const movedImOrigin = isBotHandoff ? undefined : rt.captureImOrigin?.(oldSid)
-
-    const record = { oldSid, committed: false, newSid: undefined, messages: seededMessages, promise: undefined }
-    const run = (async () => {
-      if (record.messages.length > 0) await rt.save().catch(() => {})
-      let forkedResult
-      try {
-        forkedResult = await rt.forkForegroundPart(bot, oldSid)
-      } catch (error) {
-        restorePulledMessages(record.messages.splice(0))
-        throw error
-      }
-      const { sessionId: newSid, forked, syncRoute } = forkedResult
-      // Bot might have moved, started a part switch, or been deleted while forking.
-      if (rt.botOf(bot.id) !== bot || rt.chatOf(bot.id) !== oldSid || rt.isSwitchingPart?.(oldSid)) {
-        await ctx.workspaceRegistry.archiveSession(newSid, { stopActivity: true }).catch(() => {})
-        const currentSid = rt.chatOf(bot.id)
-        const pending = record.messages.splice(0)
-        if (pending.length > 0) {
-          if (currentSid !== undefined && currentSid !== oldSid && !rt.taskOwners?.has(currentSid)) {
-            await forwardPulledMessages(currentSid, pending, bot.name)
-          } else if (rt.botOf(bot.id) === bot) {
-            restorePulledMessages(pending)
-          } else {
-            await clearPendingTransfers(pending.map(item => item.transferId))
-          }
-        }
-        return currentSid ?? newSid
-      }
-      const now = Date.now()
-      const task = {
-        id: newId(),
-        title,
-        brief: title,
-        from: newSid,
-        sessionId: oldSid,
-        segments: [],
-        startSeq,
-        ...(bot.segments?.length ? { inheritedSegments: bot.segments.map(seg => ({ ...seg })) } : {}),
-        origin,
-        status: rt.waitsForApproval?.(oldSid) ? 'waiting_approval' : 'running',
-        startedAt: entry?.since ?? now,
-        updatedAt: now,
-        ...(isBotHandoff && activeWork !== undefined ? { exchangeId: activeWork } : {}),
-        ...(movedImOrigin !== undefined ? { imOrigin: movedImOrigin } : {}),
-      }
-      ;(bot.tasks ??= []).push(task)
-      bot.sessionId = newSid
-      rt.chatOwners.set(newSid, bot.id)
-      rt.taskOwners.set(oldSid, { botId: bot.id, taskId: task.id })
-      record.committed = true
-      record.newSid = newSid
-      // Clear live IM origin on the moved background session so it never streams raw lines
-      // directly to IM; `task.imOrigin` handles approvals and the final `task-report`.
-      rt.clearImOrigin?.(oldSid)
-      if (state.questions[oldSid] !== undefined) {
-        rt.closeCard(oldSid, state.questions[oldSid], 'dismissed')
-        delete state.questions[oldSid]
-      }
-      if (state.views?.[oldSid] !== undefined) {
-        rt.closeCard(oldSid, state.views[oldSid], 'dismissed')
-        delete state.views[oldSid]
-      }
-      rt.clearActivity?.(oldSid)
-      const liveOld = rt.live.get(oldSid)
-      if (liveOld !== undefined) liveOld.steeredAt = undefined
-      await rt.save()
-      await rt.moveSchedules?.(oldSid, newSid)
-        .catch(error => rt.warn('ds-bot: moving schedules for %s after handoff failed: %s', bot.name, error))
-      await syncRoute?.().catch(error => rt.warn('ds-bot: route sync for foreground part of %s failed: %s', bot.name, error))
-      emitTaskEvent('task.started', bot, task, { origin })
-
-      // Check whether the moved turn already finished during `await forkForegroundPart`
-      // BEFORE injecting the "still running" notice, and inspect its actual `turn/end`
-      // reason so failed/stopped/max-tokens turns settle with the right status.
-      const stillRunning = rt.live.get(oldSid)?.turn !== undefined
-        || oldAgent?.status === 'running'
-        || (rt.runningJobs?.(oldSid)?.length ?? 0) > 0
-        || rt.waitsForApproval?.(oldSid)
-        || hasOpenOutgoingWorks(bot, task)
-
-      if (!stillRunning && isActiveTask(task)) {
-        const events = oldAgent?.session?.snapshotEvents?.() ?? []
-        const lastEnd = events.findLast(ev => ev?.type === 'turn/end')
-        const endReason = lastEnd?.data?.reason
-        const endFailure = endReason?.kind === 'error' ? turnFailure(endReason.error) : undefined
-        const said = lastReplyOf(oldAgent?.session, task.workDir)
-        queueMicrotask(() => void handleTurnEnd(bot, task, endReason, endFailure, said)
-          .catch(error => rt.warn('ds-bot: post-handoff settle failed for %s: %s', task.id, error)))
-      } else if (origin === 'fg-handoff') {
-        // Inform the new foreground only when the user's own previous turn moved to
-        // background and is still running (never leak hidden Bot-to-Bot work).
-        try {
-          const contextNote = forked ? '' : fallbackContextSummary(oldSid)
-          const notice = `[Background task notice] Your earlier turn ("${task.title}", ${task.id}) moved to the background and is still running there; its result will come back here when it finishes.${contextNote}`
-          await rt.ensureCapabilities(newSid)
-          const freshAgent = await rt.resolveAgent(newSid)
-          freshAgent.inject?.(createUserMessage({
-            content: [{ type: 'text', text: notice }],
-            source: { kind: SOURCE_KIND, form: 'relay', role: 'task-handoff', taskId: task.id },
-          }))
-        } catch (error) {
-          rt.warn('ds-bot: injecting task-handoff notice on %s failed: %s', newSid, error)
-        }
-      }
-
-      // Drain any Desktop/Web messages intercepted while the handoff was running
-      // (including when `channel.js:sendUser` initiated the handoff).
-      while (record.messages.length > 0) {
-        const batch = record.messages.splice(0)
-        await forwardPulledMessages(newSid, batch, bot.name)
-      }
-      return newSid
-    })()
-
-    record.promise = run.finally(() => {
-      if (handoffing.get(bot.id) === record) handoffing.delete(bot.id)
-      if (record.committed && record.newSid !== undefined && record.messages.length > 0) {
-        void forwardPulledMessages(record.newSid, record.messages.splice(0), bot.name)
-      }
-    })
-    handoffing.set(bot.id, record)
-    return record.promise
-  }
-
-  // Spawns a dedicated background task (`origin: 'bot-handoff'`) for an incoming peer
-  // Bot request while the target Bot's foreground chat is busy, without switching the
-  // user's visible foreground session or interrupting desktop drafts/IME.
-  async function spawnBotHandoffTask(target, fromSessionId, { fromBot, fromPart, parentWork, text, files = [], length, exchangeId }) {
-    const id = newId()
-    const now = Date.now()
-    const title = oneLine(`From ${fromBot.name}: ${text}`, TITLE_MAX)
-    const baseTask = {
-      id,
-      title,
-      brief: oneLine(text, BRIEF_KEPT),
-      from: fromSessionId,
-      ...(target.segments?.length ? { inheritedSegments: target.segments.map(seg => ({ ...seg })) } : {}),
-      origin: 'bot-handoff',
-      exchangeId,
-      status: 'running',
-      startedAt: now,
-      updatedAt: now,
-    }
-    const { sessionId, task } = await rt.openTaskPart(target, fromSessionId, baseTask)
-    rt.openWork?.(exchangeId, { from: fromBot.id, to: target.id, parent: parentWork, ...(fromPart ? { fromPart } : {}) })
-    try {
-      await rt.deliver({
-        fromId: fromBot.id,
-        toId: target.id,
-        sessionId,
-        ...(fromPart ? { fromPart } : {}),
-        text,
-        files,
-        ...(length === undefined ? {} : { length }),
-        role: 'request',
-        steer: false,
-        exchangeId,
+      activeAdmissionWaiters.add(onHostDispose)
+      // Keep the bounded timeout ref'd while waiting; host dispose cancels it immediately.
+      const timer = setTimeout(() => finish(holdsRequest()), timeoutMs)
+      offEvent = ctx.on('session/event', (evSession, ev) => {
+        if (evSession?.id !== sessionId) return
+        if (ev?.type === 'user/message' || ev?.type === 'turn/end' || ev?.type === 'agent/inbox/spliced') check()
       })
+      offDisposed = ctx.on('agent/disposed', (ev) => {
+        const disposedAgent = ev?.agent ?? ev
+        if ((disposedAgent?.id ?? disposedAgent?.session?.id) === sessionId) finish(holdsRequest())
+      })
+      check()
+    })
+  }
+
+  const confirmSessionFlushed = async (sessionId, requestId) => {
+    if (typeof ctx.sessions?.flush !== 'function') return false
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    const agent = ctx.get?.('agents')?.get?.(sessionId)
+    const session = agent?.session ?? ctx.sessions?.get?.(sessionId)
+    if (session === undefined) return false
+    const canVerifyAdmission = requestId !== undefined && typeof session.snapshotEvents === 'function'
+    if (!canVerifyAdmission) {
+      try {
+        if ((await ctx.sessions.flush(session)) !== true) return false
+        if (requestId !== undefined) noteLogicalAdmittedRpc(sessionId, requestId, { durable: true })
+        return true
+      } catch {
+        return false
+      }
+    }
+    const hasUserMessageIn = events => events.some(
+      ev => ev?.type === 'user/message' && (
+        ev.data?.id === requestId
+        || ev.data?.message?.id === requestId
+        || ev.data?.source?.rpcId === requestId
+      ),
+    )
+    const hasUserMessageNow = () => hasUserMessageIn(session.snapshotEvents?.() ?? [])
+    // Inbox-only evidence acks durable only while the part is still live: if a part
+    // switch committed while `flush()` was awaiting, this session is now a retired
+    // past part whose pending inbox will never be consumed again. An unconsumed
+    // inbox entry stranded there is being forwarded onto the replacement part by
+    // parts.js (or may be lost if that handoff failed), so the caller must fall
+    // through to replacement confirmation instead of trusting this part.
+    const supersededWithInboxOnlyEvidence = () => !hasUserMessageNow() && isSupersededPart(sessionId)
+    try {
+      for (let pass = 0; pass < 4; pass += 1) {
+        let before = session.snapshotEvents?.() ?? []
+        let hadUserMessageBeforeFlush = hasUserMessageIn(before)
+        const hadDurableInboxBeforeFlush = !hadUserMessageBeforeFlush
+          && collectAdmittedIdsFromEvents(before).has(requestId)
+        if (!hadUserMessageBeforeFlush && !hadDurableInboxBeforeFlush) {
+          if (agent === undefined || !isClaimedInTurn(agent, requestId)) return false
+          if (!(await waitForClaimedAdmission(sessionId, agent, requestId, hasUserMessageNow))) return false
+          before = session.snapshotEvents?.() ?? []
+          hadUserMessageBeforeFlush = hasUserMessageIn(before)
+          if (!hadUserMessageBeforeFlush) return false
+        }
+        const beforeLen = before.length
+        if ((await ctx.sessions.flush(session)) !== true) return false
+        if (hadUserMessageBeforeFlush) {
+          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true, userMessage: true })
+          return true
+        }
+        const after = session.snapshotEvents?.() ?? []
+        const spliceMutatedDuringFlush = after.length < beforeLen
+          || after.slice(beforeLen).some(ev => ev?.type === 'agent/inbox/spliced')
+        if (!spliceMutatedDuringFlush && !hasUserMessageIn(after) && collectAdmittedIdsFromEvents(after).has(requestId)) {
+          if (supersededWithInboxOnlyEvidence()) return false
+          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true, userMessage: false })
+          return true
+        }
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+
+  const findLiveAdmittedSession = (requestId, ownerKey) => {
+    for (const [sid, set] of admittedRpcIds) {
+      if (!set.has(requestId)) continue
+      if (ownerKey !== undefined && ownerKeyOf(logicalOwnerOf(sid)) !== ownerKey) continue
+      return sid
+    }
+    return undefined
+  }
+
+  const findAdmittedForSend = async ({ ref, refs, sessionId, requestId, callerSupplied = true, targetOnly = false } = {}) => {
+    if (requestId === undefined) return { admitted: false }
+    const owner = logicalOwnerOf(sessionId) ?? logicalOwnerOf(ref)
+    const ownerKey = ownerKeyOf(owner)
+    const hitResult = (hit, key) => {
+      const sid = hit.durableSessionId ?? hit.sessionId ?? findLiveAdmittedSession(requestId, key)
+      // A cached inbox-only durability proof is only valid while its owning part
+      // has not been superseded by a part switch; once retired, force re-confirmation
+      // on the replacement part instead of returning a stale `durable: true`.
+      const durable = hit.durable === true
+        && (hit.userMessage === true || (typeof sid === 'string' && !isSupersededPart(sid)))
+      return {
+        admitted: true,
+        sessionId: sid,
+        durable,
+        userMessage: hit.userMessage === true,
+      }
+    }
+    if (ownerKey !== undefined) {
+      const hit = admittedLogicalRpcIds.get(ownerKey)?.get(requestId)
+      if (hit !== undefined) return hitResult(hit, ownerKey)
+    }
+    const isImRequest = typeof requestId === 'string' && requestId.startsWith('im:')
+    if (isImRequest && !targetOnly) {
+      for (const map of admittedLogicalRpcIds.values()) {
+        const hit = map.get(requestId)
+        if (hit !== undefined) return hitResult(hit, undefined)
+      }
+    }
+    if (Array.isArray(refs) && refs.length > 0) {
+      for (const extraRef of refs) {
+        const extraKey = ownerKeyOf(logicalOwnerOf(extraRef))
+        if (extraKey === undefined) continue
+        const hit = admittedLogicalRpcIds.get(extraKey)?.get(requestId)
+        if (hit !== undefined) return hitResult(hit, extraKey)
+      }
+    }
+
+    const candidates = new Map() // sid -> { immutable: boolean }
+    const addCandidate = (sid, immutable = false) => {
+      if (typeof sid !== 'string' || sid === '') return
+      const existing = candidates.get(sid)
+      if (existing === undefined) candidates.set(sid, { immutable })
+      else if (immutable) existing.immutable = true
+    }
+    const addBotCandidates = (bot) => {
+      if (bot === undefined) return
+      addCandidate(rt.chatOf(bot.id), false)
+      for (const seg of [...(bot.segments ?? [])].reverse().slice(0, 6)) {
+        addCandidate(seg?.sessionId, true)
+      }
+    }
+    const addRoomCandidates = (room) => {
+      if (room === undefined) return
+      addCandidate(rt.sessionOfRoom?.(room), false)
+      if (Array.isArray(room?.parts)) {
+        for (const part of [...room.parts].reverse().slice(0, 4)) {
+          addCandidate(typeof part === 'string' ? part : part?.sessionId, true)
+        }
+      }
+      if (room?.segments !== null && typeof room?.segments === 'object') {
+        const segLists = Array.isArray(room.segments) ? [room.segments] : Object.values(room.segments)
+        for (const list of segLists) {
+          if (!Array.isArray(list)) continue
+          for (const seg of [...list].reverse().slice(0, 4)) {
+            addCandidate(seg?.sessionId, true)
+          }
+        }
+      }
+    }
+    addCandidate(sessionId, false)
+    if (ref !== undefined && rt.botOf(ref) === undefined && rt.roomOf(ref) === undefined) addCandidate(ref, false)
+    if (owner?.botId !== undefined) addBotCandidates(rt.botOf(owner.botId))
+    else if (owner?.roomId !== undefined) addRoomCandidates(rt.roomOf(owner.roomId))
+    if (Array.isArray(refs) && refs.length > 0) {
+      for (const extraRef of refs) {
+        const extraOwner = logicalOwnerOf(extraRef)
+        if (extraOwner?.botId !== undefined) addBotCandidates(rt.botOf(extraOwner.botId))
+        else if (extraOwner?.roomId !== undefined) addRoomCandidates(rt.roomOf(extraOwner.roomId))
+        else addCandidate(extraRef, false)
+      }
+    }
+    if (isImRequest && !targetOnly) {
+      for (const bot of Object.values(state.bots ?? {})) addBotCandidates(bot)
+      for (const room of Object.values(state.rooms ?? {})) addRoomCandidates(room)
+    }
+
+    const agents = ctx.get?.('agents')
+    const coldCandidates = []
+    for (const [sid, meta] of candidates) {
+      if (admittedRpcIds.get(sid)?.has(requestId)) {
+        noteLogicalAdmittedRpc(sid, requestId)
+        return { admitted: true, sessionId: sid, durable: false }
+      }
+      const agent = agents?.get?.(sid)
+      if (agent !== undefined) {
+        if (isAdmittedOn(agent, requestId)) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
+        continue
+      }
+      const session = ctx.sessions?.get?.(sid)
+      if (session !== undefined) {
+        if (collectAdmittedIdsFromEvents(session.snapshotEvents?.()).has(requestId)) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
+        continue
+      }
+      coldCandidates.push([sid, meta])
+    }
+    if (!callerSupplied || coldCandidates.length === 0) return { admitted: false }
+    let readFailure
+    // Persisted evidence on a retired past part proves durability only when it is
+    // an append-only `user/message`: a turn that started there is part of the
+    // conversation's permanent transcript. A pending inbox entry stranded on a
+    // superseded part is never consumed again — it counts as durable only once
+    // the replacement part durably holds it, so it must not ack `durable: true`.
+    const durableOnColdPart = (sid, hasUserMessageEvidence) => {
+      if (hasUserMessageEvidence) return true
+      return !isSupersededPart(sid)
+    }
+    for (const [sid, meta] of coldCandidates) {
+      const cached = inspectedSettledSessionRpcIds.get(sid)
+      if (cached !== undefined) {
+        const cachedEntry = cached.get(requestId)
+        if (cachedEntry !== undefined) {
+          const userMessage = cachedEntry.userMessage === true
+          const durable = durableOnColdPart(sid, userMessage)
+          noteAdmittedRpc(sid, requestId, { durable, userMessage })
+          return { admitted: true, sessionId: sid, durable, userMessage }
+        }
+        continue
+      }
+      const read = await rt.readSessionEvidence?.(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS), { preferPersisted: true })
+      if (!read || read.status === 'unavailable') return { admitted: false }
+      if (read.status === 'error') {
+        readFailure ??= read.error
+        continue
+      }
+      const classified = classifyAdmittedEvidence(read.events)
+      const foundIds = classified.admitted
+      const isPersisted = read.persisted === true
+      if (meta.immutable && read.status === 'ok' && isPersisted) {
+        const entries = new Map()
+        for (const id of foundIds) entries.set(id, { userMessage: classified.userMessages.has(id) })
+        inspectedSettledSessionRpcIds.set(sid, entries)
+        while (inspectedSettledSessionRpcIds.size > MAX_INSPECTED_SESSIONS) {
+          inspectedSettledSessionRpcIds.delete(inspectedSettledSessionRpcIds.keys().next().value)
+        }
+      }
+      if (foundIds.has(requestId)) {
+        const userMessage = classified.userMessages.has(requestId)
+        const durable = isPersisted && durableOnColdPart(sid, userMessage)
+        noteAdmittedRpc(sid, requestId, { durable, userMessage })
+        return { admitted: true, sessionId: sid, durable, userMessage }
+      }
+      if (!isPersisted || read.status === 'not_found') {
+        const attachedAgent = agents?.get?.(sid)
+        if (attachedAgent !== undefined && (isAdmittedOn(attachedAgent, requestId) || isClaimedInTurn(attachedAgent, requestId))) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
+        const attachedSession = ctx.sessions?.get?.(sid)
+        if (attachedSession !== undefined && collectAdmittedIdsFromEvents(attachedSession.snapshotEvents?.()).has(requestId)) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
+      }
+    }
+    if (readFailure !== undefined) throw readFailure
+    return { admitted: false }
+  }
+
+  const isDurableProofStillValid = (sid, requestId, userMessage = false) => {
+    if (userMessage === true) return true
+    if (typeof sid !== 'string' || sid === '') return false
+    if (!isSupersededPart(sid)) return true
+    if (requestId === undefined) return false
+    const session = ctx.get?.('agents')?.get?.(sid)?.session ?? ctx.sessions?.get?.(sid)
+    const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : undefined
+    if (!Array.isArray(events)) return false
+    return events.some(
+      ev => ev?.type === 'user/message' && (
+        ev.data?.id === requestId
+        || ev.data?.message?.id === requestId
+        || ev.data?.source?.rpcId === requestId
+      ),
+    )
+  }
+
+  const isAdmittedForSend = async (args) => (await findAdmittedForSend(args)).admitted === true
+
+  // Read-only lookup for legacy archived `bot.tasks[]` (e.g. `read_own_chat` archive recall).
+  const taskById = (taskId) => {
+    if (typeof taskId !== 'string' || taskId === '') return undefined
+    for (const bot of Object.values(state.bots ?? {})) {
+      const task = (bot.tasks ?? []).find(item => item?.id === taskId)
+      if (task !== undefined) return { bot, task }
+    }
+    return undefined
+  }
+
+  const taskBySession = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return undefined
+    for (const bot of Object.values(state.bots ?? {})) {
+      const task = (bot.tasks ?? []).find(
+        item => item?.sessionId === sessionId || (item?.segments ?? []).some(seg => seg?.sessionId === sessionId),
+      )
+      if (task !== undefined) return { bot, task }
+    }
+    return undefined
+  }
+
+  const forgetTaskSession = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    admittedRpcIds.delete(sessionId)
+    rt.taskOwners?.delete(sessionId)
+  }
+
+  const forgetBotTasks = (bot) => {
+    // Do NOT delete `bot.tasks` here: `roster.js:deleteBot` reads `openSessions(bot)`
+    // immediately after to archive memory, preserve `privateArchives[].sessionIds`,
+    // release sessions, and await `deleteSegmentNotes`.
+    forgetTaskSession(bot?.id)
+    forgetTaskSession(rt.chatOf?.(bot?.id))
+    for (const task of tasksOf(bot)) {
+      rt.cancelApprovals?.(task.sessionId)
+      dropReportFile(task.reportFile)
+      for (const sid of taskSessionIds(task)) forgetTaskSession(sid)
+    }
+  }
+
+  // Keep send-admission RPC tracking and group-relay discard hooks alive after retiring L3/L4.
+  ctx.on?.('agent/inbox/inserted', ({ agent, message } = {}) => {
+    if (message?.source?.rpcId !== undefined) {
+      noteAdmittedRpc(agent?.id ?? agent?.session?.id, message.source.rpcId)
+    }
+  })
+
+  ctx.on?.('agent/inbox/discarded', ({ agent, message } = {}) => {
+    const src = message?.source
+    if (src?.kind === SOURCE_KIND && src.role === 'post') {
+      rt.roomRelayDiscarded?.(src, agent?.id ?? agent?.session?.id)
+      return
+    }
+    if (src?.kind === SOURCE_KIND && src.role === 'room' && typeof src.exchangeId === 'string' && src.exchangeId !== '' && !rt.isMovingInboxMessage?.(message.id)) {
+      rt.finishLateRoomExchange?.(src.exchangeId)
+    }
+  })
+
+  ctx.on?.('session/event', (session, event) => {
+    if (event?.type === 'user/message' && event.data?.source?.rpcId !== undefined) {
+      noteAdmittedRpc(session?.id, event.data.source.rpcId)
+    }
+  })
+
+  const reportsDir = join(rt.home, 'reports')
+  const tasksOf = bot => Array.isArray(bot?.tasks) ? bot.tasks : []
+  const retiredTasks = () => Array.isArray(state.retiredTasks) ? state.retiredTasks : []
+  const retiredTaskSessionIds = bot => Array.isArray(bot?.retiredTaskSessions) ? bot.retiredTaskSessions : []
+  const taskSessionIds = (task) => {
+    const ids = []
+    if (typeof task?.sessionId === 'string' && task.sessionId !== '') ids.push(task.sessionId)
+    for (const seg of task?.segments ?? []) {
+      if (typeof seg?.sessionId === 'string' && seg.sessionId !== '') ids.push(seg.sessionId)
+    }
+    return [...new Set(ids)]
+  }
+  const ownedTaskSessionIds = (task) => {
+    const inherited = new Set((task?.inheritedSegments ?? []).map(segment => segment?.sessionId))
+    return taskSessionIds(task).filter(id => id !== task?.from && !inherited.has(id))
+  }
+  const dropReportFile = (file) => {
+    if (typeof file !== 'string' || !/^[A-Za-z0-9_-]+\.txt$/.test(file)) return true
+    if (rt.readOnly?.() !== undefined) return false
+    try {
+      rmSync(join(reportsDir, file), { force: true })
+      return true
+    } catch {
+      return false
+    }
+  }
+  const archivedTaskSessions = new Set()
+  const hasRegistryArchiveList = () => {
+    try {
+      const archived = ctx.workspaceRegistry?.archivedSessionIds
+      return archived !== undefined && archived !== null
+    } catch {
+      return false
+    }
+  }
+  const rememberArchivedTaskSession = (id) => {
+    if (typeof id !== 'string' || id === '' || hasRegistryArchiveList()) return
+    archivedTaskSessions.delete(id)
+    archivedTaskSessions.add(id)
+    if (archivedTaskSessions.size > MAX_ARCHIVED_TASK_FALLBACK) {
+      const oldest = archivedTaskSessions.values().next().value
+      if (oldest !== undefined) archivedTaskSessions.delete(oldest)
+    }
+  }
+  const sessionAlreadyArchived = (id) => {
+    try {
+      const archived = ctx.workspaceRegistry?.archivedSessionIds
+      if (archived !== undefined && archived !== null) {
+        if (archived instanceof Set) return archived.has(id)
+        if (Array.isArray(archived)) return archived.includes(id)
+        if (typeof archived[Symbol.iterator] === 'function') {
+          for (const item of archived) if (item === id) return true
+          return false
+        }
+      }
+    } catch {}
+    return archivedTaskSessions.has(id)
+  }
+  const hasLiveSessionOwner = id => rt.agentOf?.(id) !== undefined
+    || rt.chatOwners.has(id) || rt.groupOwners.has(id) || rt.roomOwners.has(id)
+  const hasSessionOwner = id => hasLiveSessionOwner(id) || rt.pastOwners.has(id)
+  const isInherited = id => Object.values(state.bots ?? {}).some(bot => tasksOf(bot).some(task =>
+    task?.from === id || task?.inheritedSegments?.some(segment => segment?.sessionId === id)))
+  // All legacy per-Bot background task sessions (task_start, fg-handoff, bot-handoff)
+  // no longer have any UI entry after #2808, so every settled legacy task session
+  // migrates its schedules back to the Bot/room chat and archives cleanly.
+  const unarchivedSettledHandoffIds = (task) => {
+    if (!task || !TERMINAL_TASK_STATUSES.has(task.status)) return []
+    return ownedTaskSessionIds(task).filter(id => !hasLiveSessionOwner(id) && !isInherited(id) && !sessionAlreadyArchived(id))
+  }
+  const retirementTarget = ({ botId, roomId }) => {
+    if (rt.botOf(botId) === undefined) return undefined
+    if (roomId === undefined) return rt.chatOf(botId)
+    const room = rt.roomOf(roomId)
+    return room?.members?.includes(botId) ? room.sessions?.[botId] : undefined
+  }
+  const cleanPrunedSession = (id) => {
+    for (const entries of [state.closedCards, state.closedCardSeqs, state.exchangeTurns, state.questions, state.views, state.switching]) {
+      if (entries !== undefined) delete entries[id]
+    }
+    admittedRpcIds.delete(id)
+    rt.renewMemory?.(id)
+    rt.forgetSessionParts?.(id)
+    rt.forgetSessionTurn?.(id)
+    rt.forgetSessionModel?.(id)
+    rt.releaseSession?.(id, { reason: 'task-pruned' })
+    return rt.deleteSegmentNotes?.([id])
+  }
+  const sessionBusy = (id) => {
+    const agent = ctx.get?.('agents')?.get?.(id)
+    return agent?.status === 'running' || rt.live?.get?.(id)?.turn !== undefined
+      || rt.hasPendingRecovery?.(id) === true || rt.isSwitchingPart?.(id) === true
+      || state.switching?.[id] !== undefined || (rt.runningJobs?.(id)?.length ?? 0) > 0
+  }
+
+  function pruneSettledTasks(bot, keepSessions = new Set()) {
+    const settled = tasksOf(bot).filter(task => task && TERMINAL_TASK_STATUSES.has(task.status))
+    const excess = settled.length - MAX_SETTLED_TASKS
+    if (excess <= 0) return []
+    const dropped = new Set()
+    for (const task of settled.slice(0, excess)) {
+      const ids = taskSessionIds(task)
+      if (ids.some(id => keepSessions.has(id) || sessionBusy(id))) continue
+      state.retiredTasks = [...retiredTasks(), { botId: bot.id, roomId: task.roomId, sessionIds: ownedTaskSessionIds(task), reportFile: task.reportFile }]
+      bot.retiredTaskSessions = [...new Set([...retiredTaskSessionIds(bot), ...ids])]
+      dropped.add(task)
+    }
+    if (dropped.size > 0) bot.tasks = tasksOf(bot).filter(task => !dropped.has(task))
+    return [...dropped]
+  }
+
+  let retirement = Promise.resolve()
+  let retirementStopped = false
+  let retirementRetryTimer
+  let retirementRetryDelay = 1000
+  const writeAccess = () => retirementStopped || rt.readOnly?.() !== undefined ? undefined : rt.teamWriteAccess?.()
+  const ownsRetirement = () => writeAccess() === 'locked'
+  const resetRetirementRetry = () => {
+    clearTimeout(retirementRetryTimer)
+    retirementRetryTimer = undefined
+    retirementRetryDelay = 1000
+  }
+  const retryRetirement = () => {
+    if (retirementRetryTimer !== undefined || !ownsRetirement()) return
+    retirementRetryTimer = setTimeout(() => {
+      retirementRetryTimer = undefined
+      if (ownsRetirement()) void retireTasks()
+    }, retirementRetryDelay)
+    retirementRetryTimer.unref?.()
+    retirementRetryDelay = Math.min(retirementRetryDelay * 2, 15_000)
+  }
+  const stopRetiringTasks = () => {
+    retirementStopped = true
+    resetRetirementRetry()
+    return retirement
+  }
+  async function updateRetirement(entry, next) {
+    const before = retiredTasks()
+    const after = before.flatMap(item => item === entry ? (next === undefined ? [] : [next]) : [item])
+    state.retiredTasks = after
+    try {
+      await rt.save({ required: true })
     } catch (error) {
-      rt.forgetDelivery?.(exchangeId)
-      rt.dropWork?.(exchangeId)
-      await settleTask(target, task, 'failed', { error: error?.message ?? String(error), notifyForeground: false })
+      if (state.retiredTasks === after) state.retiredTasks = before
       throw error
     }
-    emitTaskEvent('task.started', target, task, { origin: 'bot-handoff' })
-    return { ...task, sessionId }
   }
 
-  // Intercepts Desktop/Web user messages sent to a busy foreground Bot (or landing on a
-  // just-moved background task during the UI polling gap). Runs on `agent/inbox/inserted`
-  // — after `Session.append()` releases its reentrancy guard and before `wakeDriver()` or
-  // the next step claims the inbox — so `inbox.remove()` succeeds synchronously without
-  // reentering `Session.append()`.
-  const interceptForegroundUserMessage = (agent, msg) => {
-    const id = agent?.id ?? agent?.session?.id
-    if (replacedIds.delete(msg?.id)) return
-    if (id === undefined || msg?.source?.kind !== 'user' || skipInterceptIds.has(msg.id)) return
-    const target = agent.inbox?.locate?.(msg.id)?.target
-      ?? (agent.inbox?.nextStep?.some(item => item?.id === msg.id) ? 'next-step' : 'next-turn')
-    const clearSteeredAt = () => {
-      const liveEntry = rt.live.get(id)
-      if (liveEntry !== undefined && !(agent.inbox?.nextStep ?? []).some(item => item?.source?.kind === 'user')) {
-        liveEntry.steeredAt = undefined
+  // Safely archives legacy pruned/settled task sessions on upgrade, moving any schedules
+  // attached to retired task sessions back to the Bot's foreground chat before archiving.
+  function retireTasks(bots = [], keepSessions = new Set()) {
+    retirement = retirement.then(async () => {
+      const access = writeAccess()
+      if (access === undefined) return
+      const pruned = bots.filter(bot => rt.botOf(bot.id) === bot)
+        .flatMap(bot => pruneSettledTasks(bot, keepSessions))
+      const pending = retiredTasks().slice()
+      const unarchivedHandoffs = access === 'locked'
+        ? Object.values(state.bots ?? {}).flatMap(bot => tasksOf(bot).flatMap((task) => {
+            const ids = unarchivedSettledHandoffIds(task)
+            return ids.length > 0 ? [{ bot, task, sessionIds: ids }] : []
+          }))
+        : []
+      if (pruned.length === 0 && (access !== 'locked' || (pending.length === 0 && unarchivedHandoffs.length === 0))) return
+      await rt.save({ required: true })
+      if (access !== 'locked') return
+      let retry = false
+      for (const entry of pending) {
+        const current = () => ownsRetirement() && retiredTasks().includes(entry)
+        if (!current()) return
+        const remaining = []
+        for (const id of entry.sessionIds ?? []) {
+          if (!current()) return
+          if (hasSessionOwner(id)) continue
+          if (keepSessions.has(id) || sessionBusy(id) || isInherited(id)) {
+            remaining.push(id)
+            continue
+          }
+          try {
+            const target = retirementTarget(entry)
+            if (target !== undefined) await rt.moveSchedules?.(id, target)
+            if (!current()) return
+            if (hasSessionOwner(id)) continue
+            if (sessionBusy(id) || isInherited(id) || retirementTarget(entry) !== target) {
+              remaining.push(id)
+              continue
+            }
+            if (!sessionAlreadyArchived(id)) {
+              await ctx.workspaceRegistry?.archiveSession?.(id)
+              rememberArchivedTaskSession(id)
+            }
+          } catch (error) {
+            if (error?.name !== 'WorkspaceUnknownSessionError' || error.sessionId !== id) {
+              remaining.push(id)
+              if (error?.code !== 'schedule/pending') {
+                rt.warn?.('ds-bot: task Session %s not archived yet: %s', id, error)
+                retry = true
+              }
+              continue
+            }
+            rememberArchivedTaskSession(id)
+          }
+          if (!current()) return
+          if (!hasSessionOwner(id)) await cleanPrunedSession(id)
+        }
+        if (!current()) return
+        if (remaining.length > 0 && remaining.length === (entry.sessionIds ?? []).length) continue
+        let completed = entry
+        if ((entry.sessionIds ?? []).length > 0) {
+          completed = { ...entry, sessionIds: remaining }
+          await updateRetirement(entry, completed)
+        }
+        if (remaining.length > 0 || !ownsRetirement() || !retiredTasks().includes(completed)) continue
+        if (dropReportFile(completed.reportFile)) await updateRetirement(completed, undefined)
       }
-    }
-
-    // Case 1: Post-handoff polling gap — a Desktop/Web composer still pointing at the
-    // old sessionId after `bot.sessionId` moved on. Redirect user messages to foreground.
-    const taskOwner = rt.taskOwners?.get(id)
-    if (taskOwner !== undefined) {
-      if (agent?.inbox?.remove === undefined) return
-      const wasIdle = agent.status === 'idle'
-      if (!agent.inbox.remove(msg.id)) return
-      if (wasIdle && !hasInboxInput(agent)) rejectEmptyTaskWake.add(id)
-      clearSteeredAt()
-      const pulled = [{ msg, target, oldAgent: agent }]
-      recordPendingTransfers(pulled, taskOwner.roomId !== undefined ? { roomId: taskOwner.roomId } : { botId: taskOwner.botId })
-      void (async () => {
-        if (taskOwner.roomId !== undefined) {
-          const room = rt.roomOf(taskOwner.roomId)
-          const roomSid = room === undefined ? undefined : rt.sessionOfRoom(room)
-          if (roomSid !== undefined && roomSid !== id) await forwardPulledMessages(roomSid, pulled, room.name)
-          else await clearPendingTransfers(pulled.map(item => item.transferId))
-          return
+      for (const { bot, task, sessionIds } of unarchivedHandoffs) {
+        if (!ownsRetirement()) return
+        if (rt.botOf(bot.id) !== bot || !tasksOf(bot).includes(task)) continue
+        for (const id of sessionIds) {
+          if (!ownsRetirement()) return
+          if (hasLiveSessionOwner(id) || sessionAlreadyArchived(id)) continue
+          if (keepSessions.has(id) || sessionBusy(id)) continue
+          try {
+            const target = retirementTarget({ botId: bot.id, roomId: task.roomId })
+            if (target !== undefined && target !== id) await rt.moveSchedules?.(id, target)
+            if (!ownsRetirement()) return
+            if (hasLiveSessionOwner(id) || sessionAlreadyArchived(id)) continue
+            if (keepSessions.has(id) || sessionBusy(id) || retirementTarget({ botId: bot.id, roomId: task.roomId }) !== target) continue
+            await ctx.workspaceRegistry?.archiveSession?.(id)
+            rememberArchivedTaskSession(id)
+            rt.releaseSession?.(id, { reason: 'task-archived' })
+          } catch (error) {
+            if (error?.name === 'WorkspaceUnknownSessionError' && error.sessionId === id) {
+              rememberArchivedTaskSession(id)
+              rt.releaseSession?.(id, { reason: 'task-archived' })
+              continue
+            }
+            if (error?.code !== 'schedule/pending') {
+              rt.warn?.('ds-bot: task Session %s not archived yet: %s', id, error)
+              retry = true
+            }
+          }
         }
-        const pending = handoffing.get(taskOwner.botId)
-        if (pending !== undefined) await pending.promise.catch(() => {})
-        const ownerBot = rt.botOf(taskOwner.botId)
-        let fgSid = ownerBot === undefined ? undefined : rt.chatOf(ownerBot.id)
-        if (fgSid === undefined || fgSid === id || rt.taskOwners?.has(fgSid)) {
-          await clearPendingTransfers(pulled.map(item => item.transferId))
-          return
-        }
-        if (shouldMoveForeground(ownerBot, fgSid)) {
-          const fgAgent = ctx.get('agents')?.get(fgSid)
-          const rebased = pulled.map(item => ({ ...item, oldAgent: fgAgent }))
-          fgSid = await handoffForeground(ownerBot, fgSid, rebased)
-          return
-        }
-        await forwardPulledMessages(fgSid, pulled, ownerBot?.name)
-      })().catch(error => rt.warn('ds-bot: redirecting user input from background task %s failed: %s', id, error))
-      return
-    }
-
-    // Case 2: Busy foreground — pull any earlier queued user prompts plus this message
-    // synchronously in FIFO order and move the busy turn intact into `bot.tasks[]`.
-    const botId = rt.chatOwners.get(id)
-    const bot = botId === undefined ? undefined : rt.botOf(botId)
-    if (!shouldMoveForeground(bot, id)) return
-    if (agent?.inbox?.remove === undefined) return
-    const earlier = handoffing.get(bot.id)?.oldSid === id ? [] : pullPendingUserMessages(agent, msg.id)
-    if (!agent.inbox.remove(msg.id)) {
-      if (earlier.length > 0) restorePulledMessages(earlier)
-      return
-    }
-    clearSteeredAt()
-    const pulled = [...earlier, { msg, target, oldAgent: agent }]
-    recordPendingTransfers(pulled, { botId: bot.id })
-
-    void handoffForeground(bot, id, pulled).catch((error) => {
-      rt.warn('ds-bot: foreground handoff for %s failed; restored input: %s', bot.name, error)
+      }
+      if (retry) retryRetirement()
+      else resetRetirementRetry()
+    }).catch((error) => {
+      if (ownsRetirement()) rt.warn?.('ds-bot: task retirement failed: %s', error)
     })
+    return retirement
   }
 
-  // Desktop/Web foreground busy auto-handoff runs on `agent/inbox/inserted` (outside
-  // `Session.append()`), avoiding DSH's reentrancy guard on `session/event`.
-  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
-    interceptForegroundUserMessage(agent, message)
-  })
-
-  // Strict turn/end state machine guard + in-place queue edit (`inbox.replace`) tagging.
-  ctx.on('session/event', (session, event) => {
-    if (event?.type === 'agent/inbox/spliced') {
-      if ((event.data?.removedCount ?? 0) > 0 && (event.data?.inserted?.length ?? 0) > 0) {
-        for (const msg of event.data.inserted) {
-          if (msg?.id !== undefined) replacedIds.add(msg.id)
+  // Safe upgrade migration: cleanly archive/close any legacy active `bot.tasks[]` in
+  // `state.json` and any legacy non-terminal `task:*` works in `coordination.sqlite`
+  // left behind by v0.3.9–v0.4.3, without losing archived session history or failing boot.
+  async function reconcileTasksAfterRestart(keepSessions = new Set()) {
+    if (rt.readOnly?.() !== undefined || rt.coordDbError?.() != null) {
+      return { retiredStateTasks: 0, retiredCoordWorks: 0 }
+    }
+    const now = Date.now()
+    let retiredStateTasks = 0
+    const legacyTaskIds = new Set()
+    const legacyTaskSessionIds = new Set()
+    // Build the set of real non-task live sessions (Bot foreground chats + Room/group sessions)
+    // WITHOUT consulting `rt.chatOwners` / `rt.taskOwners`, because `store.js:indexSessions()`
+    // pre-indexes active legacy `bot.tasks[]` into `chatOwners`/`taskOwners` at startup.
+    const liveNonTaskSessions = new Set()
+    for (const bot of Object.values(state.bots ?? {})) {
+      // Only the Bot's current foreground session (`rt.chatOf(bot.id)`) is live.
+      // Never add `bot.id` unconditionally: a Bot's initial session ID equals `bot.id`,
+      // and after a legacy `fg-handoff` or rollover `bot.id` may belong to a retired task.
+      const chatId = rt.chatOf?.(bot?.id)
+      if (typeof chatId === 'string' && chatId !== '') liveNonTaskSessions.add(chatId)
+    }
+    for (const room of Object.values(state.rooms ?? {})) {
+      const roomSid = rt.sessionOfRoom?.(room)
+      if (typeof roomSid === 'string' && roomSid !== '') liveNonTaskSessions.add(roomSid)
+      for (const sid of Object.values(room?.sessions ?? {})) {
+        if (typeof sid === 'string' && sid !== '') liveNonTaskSessions.add(sid)
+      }
+    }
+    const botsWithTasks = []
+    for (const bot of Object.values(state.bots ?? {})) {
+      if (!Array.isArray(bot.tasks) || bot.tasks.length === 0) continue
+      botsWithTasks.push(bot)
+      for (const task of bot.tasks) {
+        if (typeof task?.id === 'string' && task.id !== '') legacyTaskIds.add(task.id)
+        const owned = ownedTaskSessionIds(task).filter(sid => !liveNonTaskSessions.has(sid) && !isInherited(sid))
+        for (const sid of owned) legacyTaskSessionIds.add(sid)
+        if (!task || TERMINAL_TASK_STATUSES.has(task.status)) continue
+        task.status = 'stopped'
+        task.retired = true
+        task.finishedAt ??= now
+        task.updatedAt = now
+        task.summary ??= 'Archived on upgrade: per-Bot background task sessions were retired.'
+        retiredStateTasks += 1
+        const roomMeta = typeof task.roomId === 'string' && task.roomId !== '' ? { roomId: task.roomId } : {}
+        for (const sid of owned) {
+          rt.chatOwners?.delete(sid)
+          rt.taskOwners?.delete(sid)
+          rt.pastOwners?.set(sid, { botId: bot.id, ...roomMeta })
         }
       }
-      return
     }
-    if (event?.type !== 'turn/end') return
-    const id = session?.id
-    const found = taskBySession(id)
-    if (found === undefined) return
-    const { bot, task } = found
-    if (!isActiveTask(task)) return
+    if (Array.isArray(state.pendingHandoffInputs) && state.pendingHandoffInputs.length > 0) {
+      delete state.pendingHandoffInputs
+      retiredStateTasks += 1
+    }
 
-    const reason = event.data?.reason
-    // 1. Host shutdown (`disposed`) or steer cut: keep task active.
-    if (reason?.kind === 'aborted' && (reason.reason?.kind === 'disposed' || (reason.reason?.kind === 'hook' && reason.reason?.reason === STEER_CUT))) return
-    // 2. Context rollover / part switch: old segment yields to the new segment.
-    const liveEntry = rt.live.get(id)
-    if (rt.isSwitchingPart?.(id) || liveEntry?.switched === true || liveEntry?.lastSwitched === true || reason?.kind === 'blocked') return
-
-    const failure = reason?.kind === 'error' ? turnFailure(reason.error) : undefined
-    const said = lastReplyOf(session, task.workDir)
-    queueMicrotask(() => void handleTurnEnd(bot, task, reason, failure, said)
-      .catch(error => rt.warn('ds-bot: settling task %s failed: %s', task.id, error)))
-  })
-
-  async function handleTurnEnd(bot, task, reason, failure, said) {
-    if (!isActiveTask(task) || settling.has(task.id)) return
-    // 3. Turn cancelled externally (not disposed, not already stopped).
-    if (reason?.kind === 'aborted') {
-      await settleTask(bot, task, 'stopped', { error: reason.reason?.reason ?? reason.reason?.kind ?? 'cancelled', notifyForeground: true })
-      return
-    }
-    // 4. Turn ended in model/runtime error.
-    if (reason?.kind === 'error' || failure !== undefined) {
-      const msg = failure?.message || failure?.code || reason?.error?.message || reason?.message || 'model call failed'
-      await settleTask(bot, task, 'failed', { text: said, error: msg, notifyForeground: true })
-      return
-    }
-    // 5. Ignore part-switch handoff acknowledgment turns, or a new turn / follow-up / retry already in flight.
-    if (said === HANDOFF_ACK || delivering.has(task.id)) return
-    const currentLive = rt.live.get(task.sessionId)
-    if (currentLive?.turn !== undefined || currentLive?.retrying === true) return
-    // 6. Still waiting on background shell jobs inside this task.
-    if ((rt.runningJobs?.(task.sessionId)?.length ?? 0) > 0) return
-    // 7. Still waiting on an approval card.
-    if (rt.waitsForApproval?.(task.sessionId)) {
-      if (task.status !== 'waiting_approval') {
-        task.status = 'waiting_approval'
-        task.updatedAt = Date.now()
-        await rt.save()
-      }
-      return
-    }
-    // 8. Still waiting on outgoing Bot-to-Bot / group report-back works.
-    if (hasOpenOutgoingWorks(bot, task)) {
-      if (task.status !== 'waiting_work') {
-        task.status = 'waiting_work'
-        task.updatedAt = Date.now()
-        await rt.save()
-      }
-      return
-    }
-    const finalText = reason?.kind === 'max-tokens' ? cutOffText(said) : said
-    await settleTask(bot, task, 'completed', { text: finalText, notifyForeground: true })
-  }
-
-  const callerScopeOf = (exec) => {
-    const id = exec.agent?.id
-    if (id === undefined || rt.taskOwners?.has(id)) return undefined
-    const groupOwner = rt.groupOwners.get(id)
-    if (groupOwner !== undefined) {
-      const bot = rt.botOf(groupOwner.botId)
-      return bot === undefined ? undefined : { bot, roomId: groupOwner.roomId }
-    }
-    const botId = rt.chatOwners.get(id)
-    const bot = botId === undefined ? undefined : rt.botOf(botId)
-    return bot === undefined ? undefined : { bot, roomId: undefined }
-  }
-  const rejectIfTask = (exec) => (rt.taskOwners?.has(exec.agent?.id)
-    ? 'Background tasks cannot manage other background tasks. Finish your work and report back to your chat.'
-    : undefined)
-
-  const hasRoomTasks = (roomId, botId) => activeTasksOf(rt.botOf(botId)).some(task => task.roomId === roomId)
-  const activeRoomTasks = () => {
-    const out = []
-    for (const bot of Object.values(state.bots)) {
-      for (const task of activeTasksOf(bot)) {
-        if (task.roomId !== undefined) out.push({ roomId: task.roomId, botId: bot.id, task })
-      }
-    }
-    return out
-  }
-  async function stopMemberRoomTasks(roomId, botId, reason = 'stopped') {
-    const bot = rt.botOf(botId)
-    if (bot === undefined) return false
-    let stopped = false
-    for (const task of activeTasksOf(bot)) {
-      if (task.roomId !== roomId) continue
-      stopped = (await stopTask(bot, task, reason, { notifyForeground: false })) || stopped
-    }
-    return stopped
-  }
-  async function stopRoomTasks(roomId, reason = 'stopped') {
-    let stopped = false
-    for (const bot of Object.values(state.bots)) {
-      stopped = (await stopMemberRoomTasks(roomId, bot.id, reason)) || stopped
-    }
-    return stopped
-  }
-
-  rt.teamTools.push(defineTool({
-    name: 'task_start',
-    description: 'Start a background task in a separate Session while this chat stays free. Works in your own chat and in group chats (inheriting the group folder, permissions, and memory). It inherits chat context when possible (on local CLI agents it starts a fresh CLI session with a recent summary), and its final reply comes back here when it finishes.',
-    parameters: {
-      title: { type: 'string', required: true, description: `Short name for the task, at most ${TITLE_MAX} characters, in the user's language` },
-      brief: { type: 'string', required: true, description: 'Clear goal, scope, and what to report back' },
-      workdir: { type: 'string', description: 'Optional separate working folder (e.g. a git worktree) for this task' },
-    },
-    output,
-    async execute(args, exec) {
-      await rt.load()
-      const blocked = rejectIfTask(exec)
-      if (blocked !== undefined) return blocked
+    let retiredCoordWorks = 0
+    let shouldKickScheduler = false
+    const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    if (coordDb && !coordDb.readonly && !coordDb.isClosed?.()) {
       try {
-        const task = await startTask(exec.agent?.id, args, exec)
-        const mode = task.forked ? 'with full chat context' : 'in a fresh session with recent summary'
-        return `Started background task "${task.title}" (${task.id}) ${mode}. Its result will come back here when it finishes; do not wait for it.`
+        // Scan ALL active works (`limit: null`) so large settled histories never truncate migration.
+        // Retire ONLY legacy per-Bot background task works (`task:*`) and legacy `bot-handoff`
+        // delegations bound to retired task IDs/sessions (`apiMeta.taskId`, `meta.taskId`, or
+        // owned retired task sessionId). Never match `logicalAddress` alone because live multi-Bot
+        // delegations also use `task:<exchangeId>` logical addresses.
+        const activeWorks = coordDb.listWorks({ activeOnly: true, limit: null })
+        for (const w of activeWorks) {
+          if (!w || ['done', 'failed', 'stopped'].includes(w.status)) continue
+          const isLegacyTaskWork = w.workId.startsWith('task:')
+          const targetChat = rt.chatOf?.(w.botId)
+          const linkedTaskId = typeof w.apiMeta?.taskId === 'string'
+            ? w.apiMeta.taskId
+            : (typeof w.meta?.taskId === 'string' ? w.meta.taskId : undefined)
+          const boundToRetiredTaskSession = (linkedTaskId !== undefined && legacyTaskIds.has(linkedTaskId) && w.sessionId !== targetChat)
+            || (typeof w.sessionId === 'string' && legacyTaskSessionIds.has(w.sessionId))
+          const isLegacyHandoffWork = !isLegacyTaskWork && boundToRetiredTaskSession
+          if (!isLegacyTaskWork && !isLegacyHandoffWork) continue
+
+          if (isLegacyTaskWork) {
+            const res = coordDb.stopWork(w.workId, {
+              reason: 'Per-Bot background task sessions were retired on upgrade',
+              cascadeChildren: true,
+              notifyParents: false,
+            })
+            if (res?.settled) {
+              retiredCoordWorks += 1
+              for (const call of res.settledCalls ?? []) {
+                if (!call?.parentWorkId) continue
+                const repaired = coordDb.unstarveWaitingWork?.(call.parentWorkId, { reason: 'legacy_task_retired' })
+                if (repaired?.action === 'requeued') shouldKickScheduler = true
+              }
+            }
+            continue
+          }
+
+          // Legacy `bot-handoff` delegation: if it was still queued with zero deliveries to the
+          // retired task session, rebind it directly to the Bot's foreground chat so it still runs,
+          // and clear `apiMeta.taskId` so repeated startup reconciliations are idempotent.
+          // Otherwise settle it cleanly with `notifyParents: true` so waiting caller Bots wake up.
+          const unconsumedQueued = w.status === 'queued'
+            && (w.lastDeliveredSeq ?? 0) === 0
+            && (w.lastConsumedSeq ?? 0) === 0
+            && !w.activeDeliveryKey
+          if (unconsumedQueued && typeof targetChat === 'string' && targetChat !== '' && targetChat !== w.sessionId) {
+            const rebound = coordDb.rebindSession?.(w.workId, targetChat, { enqueue: true, reason: 'legacy_bot_handoff_retired' })
+            if (rebound !== undefined) {
+              if (w.apiMeta?.taskId !== undefined) {
+                coordDb.updateApiMeta?.(w.workId, { taskId: undefined, origin: 'rebound-from-bot-handoff' })
+              }
+              retiredCoordWorks += 1
+              shouldKickScheduler = true
+              continue
+            }
+          }
+          const senderName = rt.botOf?.(w.botId)?.name ?? 'The other Bot'
+          const tag = w.workRef ? ` #${w.workRef}` : ''
+          const summaryText = 'Background handoff task session was retired on upgrade.'
+          const res = coordDb.stopWork(w.workId, {
+            reason: summaryText,
+            cascadeChildren: true,
+            notifyParents: true,
+            summary: summaryText,
+            resultMeta: {
+              role: 'reply',
+              replyTo: w.workId,
+              ...(w.workRef ? { workRef: w.workRef } : {}),
+              senderName,
+              renderedText: `[Work${tag} stopped · ${senderName}]\n${summaryText}`,
+              source: {
+                replyTo: w.workId,
+                ...(w.workRef ? { workRef: w.workRef } : {}),
+                senderName,
+              },
+            },
+          })
+          if (res?.settled) {
+            retiredCoordWorks += 1
+            if ((res.wokenParents?.length ?? 0) > 0 || (res.wokenAskers?.length ?? 0) > 0) {
+              shouldKickScheduler = true
+            }
+          }
+        }
       } catch (error) {
-        return error.message
+        rt.warn?.('ds-bot: retiring legacy task works on startup failed: %s', error?.message ?? error)
       }
-    },
-  }))
+    }
 
-  rt.teamTools.push(defineTool({
-    name: 'task_send',
-    description: 'Send a follow-up instruction to one of your active background tasks in this chat.',
-    parameters: {
-      task: { type: 'string', required: true, description: 'Task id or title from task_list' },
-      text: { type: 'string', required: true, description: 'Follow-up message for the task' },
-    },
-    output,
-    async execute({ task: ref, text }, exec) {
-      await rt.load()
-      const blocked = rejectIfTask(exec)
-      if (blocked !== undefined) return blocked
-      const scope = callerScopeOf(exec)
-      const task = scope === undefined ? undefined : findTask(scope.bot, ref, scope.roomId)
-      if (task === undefined) return 'No such task of yours. See task_list.'
-      if (!isActiveTask(task)) return `Task "${task.title}" (${task.id}) is ${task.status}. Start a new task if more work is needed.`
-      await deliverToTask(task.id, { text, steer: true })
-      return `Sent follow-up to task "${task.title}" (${task.id}).`
-    },
-  }))
-
-  rt.teamTools.push(defineTool({
-    name: 'task_stop',
-    description: 'Stop one of your active background tasks and any background shell jobs it started.',
-    parameters: {
-      task: { type: 'string', required: true, description: 'Task id or title from task_list' },
-    },
-    output,
-    async execute({ task: ref }, exec) {
-      await rt.load()
-      const blocked = rejectIfTask(exec)
-      if (blocked !== undefined) return blocked
-      const scope = callerScopeOf(exec)
-      const task = scope === undefined ? undefined : findTask(scope.bot, ref, scope.roomId)
-      if (task === undefined) return 'No such task of yours. See task_list.'
-      if (!isActiveTask(task)) return `Task "${task.title}" (${task.id}) is already ${task.status}.`
-      await stopTask(scope.bot, task, 'stopped by the Bot', { notifyForeground: false })
-      return `Stopped task "${task.title}" (${task.id}).`
-    },
-  }))
-
-  rt.teamTools.push(defineTool({
-    name: 'task_list',
-    description: 'List your background tasks in this chat with id, title, status, and start time.',
-    parameters: {},
-    output,
-    async execute(_args, exec) {
-      await rt.load()
-      const blocked = rejectIfTask(exec)
-      if (blocked !== undefined) return blocked
-      const scope = callerScopeOf(exec)
-      const list = scope === undefined ? [] : scopedTasksOf(scope.bot, scope.roomId)
-      if (list.length === 0) return 'No background tasks.'
-      return list.map(task => `${task.id} · ${task.title} · ${statusOf(task)} · started ${new Date(task.startedAt).toISOString()}`).join('\n')
-    },
-  }))
-
-  rt.teamTools.push(defineTool({
-    name: 'task_read',
-    description: 'Read the full report or latest reply of one of your background tasks in this chat.',
-    parameters: {
-      task: { type: 'string', required: true, description: 'Task id or title from task_list' },
-    },
-    output,
-    async execute({ task: ref }, exec) {
-      await rt.load()
-      const blocked = rejectIfTask(exec)
-      if (blocked !== undefined) return blocked
-      const scope = callerScopeOf(exec)
-      const task = scope === undefined ? undefined : findTask(scope.bot, ref, scope.roomId)
-      if (task === undefined) return 'No such task of yours. See task_list.'
-      const header = `${task.id} · ${task.title} · ${statusOf(task)}`
-      const saved = readReportFile(task.reportFile)
-      if (saved !== undefined) return `${header}\n\n${saved}`
-      const agent = ctx.get('agents')?.get(task.sessionId) ?? await rt.resolveAgent(task.sessionId).catch(() => undefined)
-      const latest = agent !== undefined ? lastReplyOf(agent.session, task.workDir) : ''
-      if (latest !== '') return `${header}\n\n${latest}`
-      if (task.summary) return `${header}\n\n${task.summary}`
-      if (task.error) return `${header}\n\nError: ${task.error}`
-      return `${header}\n\n(No output recorded yet.)`
-    },
-  }))
+    if (retiredStateTasks > 0) {
+      try { await rt.save?.() } catch {}
+    }
+    if (botsWithTasks.length > 0 || retiredTasks().length > 0) {
+      await retireTasks(botsWithTasks, keepSessions)
+    }
+    if (shouldKickScheduler) rt.kickScheduler?.()
+    return { retiredStateTasks, retiredCoordWorks }
+  }
 
   Object.assign(rt, {
-    startTask,
-    shouldMoveForeground,
-    isHandingOff: id => id !== undefined && [...handoffing.values()].some(record => record.oldSid === id),
-    consumeEmptyTaskWake: id => id !== undefined && rejectEmptyTaskWake.delete(id),
-    handoffForeground,
-    spawnBotHandoffTask,
-    stopTask: async (botId, taskId, reason = 'cancelled by the user') => {
-      const bot = rt.botOf(botId)
-      const task = findTask(bot, taskId, null)
-      if (task === undefined) throw Object.assign(new Error('Unknown task'), { code: 'bot/not-found' })
-      const stopped = await stopTask(bot, task, reason, { notifyForeground: false })
-      if (stopped && task.roomId !== undefined) {
-        await rt.reconcileStoppedRoomTask?.(task.roomId, bot.id)
-      }
-      return stopped
-    },
-    stopAllTasksOfBot,
-    hasRoomTasks,
-    activeRoomTasks,
-    stopMemberRoomTasks,
-    stopRoomTasks,
-    deliverToTask,
-    taskViewOf,
-    taskById: findTaskGlobal,
+    startTask: async () => { throw retiredError() },
+    canMoveForeground: () => false,
+    canBackgroundView: () => ({}),
+    mustIsolateHiddenWork: () => false,
+    shouldSpawnPeerTask: () => false,
+    shouldMoveForeground: () => false,
+    isLocalCliSession,
+    isSupersededPart,
+    isDurableProofStillValid,
+    isAdmittedOn,
+    findAdmittedForSend,
+    isAdmittedForSend,
+    confirmSessionFlushed,
+    noteAdmittedRpc,
+    noteSendPrompted,
+    isHandingOff: () => false,
+    isTaskSettling: () => false,
+    consumeEmptyTaskWake: () => false,
+    guardTaskInputPreStep: undefined,
+    handoffForeground: async () => { throw retiredError('Moving a live turn to a background task has been retired. Queue your message or delegate to another Bot.') },
+    moveForegroundToBackground: async () => { throw retiredError('Moving a live turn to a background task has been retired. Queue your message or delegate to another Bot.') },
+    spawnBotHandoffTask: async () => { throw retiredError() },
+    stopTask: async () => false,
+    stopAllTasksOfBot: async () => {},
+    hasRoomTasks: () => false,
+    activeRoomTasks: () => [],
+    stopMemberRoomTasks: async () => {},
+    stopRoomTasks: async () => {},
+    deliverToTask: async () => { throw retiredError() },
+    taskViewOf: () => [],
+    taskById,
     taskBySession,
-    taskStatusOf: statusOf,
+    taskStatusOf: () => undefined,
     forgetBotTasks,
-    reconcileEndedTask,
+    reconcileEndedTask: async () => false,
     reconcileTasksAfterRestart,
-    onTaskEvent,
+    retireTasks,
+    stopRetiringTasks,
+    retireSettledTasksAfterIdle: () => {},
+    onTaskEvent: () => () => {},
   })
 }

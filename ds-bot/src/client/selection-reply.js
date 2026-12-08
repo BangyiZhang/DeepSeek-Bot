@@ -12,7 +12,7 @@ const sameRange = (a, b) => a?.root === b?.root && a?.text === b?.text
   && a?.range.endContainer === b?.range.endContainer && a?.range.endOffset === b?.range.endOffset
 
 export function quoteAnchor(quote, selection, bounds) {
-  const scroll = quote.root.closest('[data-conversation-scroll]')?.getBoundingClientRect()
+  const scroll = quote.root.closest('[data-bt-scroll]')?.getBoundingClientRect()
   const top = Math.max(bounds.top, scroll?.top ?? bounds.top)
   const bottom = Math.min(bounds.bottom, scroll?.bottom ?? bounds.bottom)
   const rects = [...quote.range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0 && rect.bottom > top && rect.top < bottom && rect.right > bounds.left && rect.left < bounds.right)

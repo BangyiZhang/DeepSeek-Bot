@@ -25,19 +25,24 @@
 // provider's prefix cache holds; a fresh part, or a checkpoint (which breaks the cache
 // anyway), freezes it anew.
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs'
-import { appendFile, mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFile, mkdir, open as openFile, readdir, readFile, rename, stat, truncate, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
+import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { openSessions } from './threads.js'
-import { replaceFile } from './files.js'
+import { REPLY_KIND } from './constants.js'
+import { isActiveTask, openSessions } from './threads.js'
+import { replaceFile, replaceFileSync } from './files.js'
 import { assembleLlmStream } from './models.js'
-import { inside, pendingPath, read as readPending, record as pendingRecord, relativePath, serialize as serializePending } from './memory-pending.js'
+import { stableCacheKey } from './cache-key.js'
+import { inside, pendingPath, read as readPending, readAsync as readPendingAsync, record as pendingRecord, relativePath, serialize as serializePending } from './memory-pending.js'
+import { linesFor } from './steward.js'
 import { estimateTokens, splitRef, textOf, unquote } from './text.js'
-import { EMPTY_MAIN, GONE, DENIED, HEADING, MAIN, MEMORY_LIMITS, NO_MATCH, ROUTED, addLink, bodySize, cleanDay, cleanEntry, cleanTopic, entryId, fitWindow, formatEntry, insertEntry, isExpired, isPinned, joinLines, looksSecret, matchEntries, newEntryId, parseAsk, parseMemory, promptEntry, TEAM_SHARED, removeLink, splitMeta, squash, topicAbout, WINDOW_SHARE } from './memory-entries.js'
+import { EMPTY_MAIN, GONE, DENIED, MAIN, MEMORY_LIMITS, NO_MATCH, RECENT_REMOVAL, REFUSED, ROUTED, addLink, bodySize, cleanDay, cleanEntry, cleanTopic, entryId, fitWindow, formatEntry, insertEntry, isEmptyTopic, isExpired, isPinned, joinLines, looksSecret, matchEntries, newEntryId, parseAsk, parseMemory, promptEntry, readdMatch, TEAM_SHARED, removeLink, splitMeta, squash, topicAbout, WINDOW_SHARE, wordsOf } from './memory-entries.js'
 import { entryWords, pickRecalled, rankEntries } from './memory-search.js'
-import { GROUP_HEADING, GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, RECALL_HEADING, RECALL_NOTE, SUMMARY_SYSTEM, UPDATE_HEADING, UPDATE_NOTE, askRequest, askSystem, groupNote, groupSummaryRequest, memoryRules, summaryRequest, teamRule } from './memory-copy.js'
+import { GROUP_HEADING, GROUP_MEMORY_SOURCE, GROUP_REVIEW_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE, RECALL_HEADING, RECALL_NOTE, SUMMARY_SYSTEM, UPDATE_HEADING, UPDATE_NOTE, askRequest, askSystem, groupNote, groupSummaryRequest, memoryRules, summaryRequest, teamRule } from './memory-copy.js'
+import { install as ensureContextRuntime } from './context-runtime.js'
 import { installReview } from './memory-review.js'
 import { installTidy } from './memory-tidy.js'
 import { output } from './tools.js'
@@ -77,13 +82,42 @@ function providerFailure(failure) {
 const SUMMARY_TEXT_MAX = 8_000
 const ASK_TEXT_MAX = 2_000
 const ASK_CHANGES_MAX = 20
+// Bounded prompt budgets for panel summary and panel Q&A so large multi-topic memories
+// never overflow the keeper's context window.
+const PANEL_MEMORY_MIN = 8_000
+const PANEL_MEMORY_DEFAULT = 24_000
+const PANEL_MEMORY_MAX = 48_000
 // A write the tools refused, and a write that broke. The code says which, so
 // nothing has to read the message to know what happened.
-const REFUSED = 'memory/refused'
 const FAILED = 'memory/failed'
 // A call to save nothing at all.
 const EMPTY = 'memory/empty'
 const NEWS_TEXT_MAX = 160
+const SNAPSHOT_PRUNE_MS = 30 * 60_000
+const SNAPSHOT_PRUNE_BATCH = 8
+// The re-add guard: an entry memory dropped is not silently re-added within this
+// window. The scan reads back from the end of each log until a row older than the
+// window turns up, bounded in bytes so a large log stays a bounded read.
+const READD_WINDOW_MS = 14 * 24 * 60 * 60_000
+const READD_SCAN_CHUNK = 64 * 1024
+const READD_SCAN_MAX_BYTES = 4 * 1024 * 1024
+const READD_CLIP = 160
+const MEMORY_IO_CONCURRENCY = 16
+
+async function mapLimited(items, limit, work) {
+  if (items.length === 0) return []
+  const results = new Array(items.length)
+  let next = 0
+  const lane = async () => {
+    while (next < items.length) {
+      const index = next
+      next += 1
+      results[index] = await work(items[index], index)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane))
+  return results
+}
 
 
 export function install(rt) {
@@ -93,6 +127,7 @@ export function install(rt) {
     Object.assign(rt, {
       memoryEnabled: false,
       renewMemory: () => {},
+      freshMemoryView: () => undefined,
       archiveBotMemory: async () => {},
       archiveGroupMemory: async () => {},
       memoryEndpoint: async () => { throw new Error('Memory is turned off on this host') },
@@ -104,7 +139,7 @@ export function install(rt) {
     return
   }
 
-  const reviewOn = config.memoryReview !== false
+  const reviewOn = () => config.memoryReview !== false && state.prefs.memoryReview !== false
   const root = join(home, 'memory')
   const journalPath = join(root, 'journal.jsonl')
   // The half-written row of the change log, kept beside it as the evidence it is.
@@ -147,10 +182,43 @@ export function install(rt) {
       return unreadable(path, error)
     }
   }
+  const readTextAsync = async (path) => {
+    try {
+      return await readFile(path, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') return ''
+      return unreadable(path, error)
+    }
+  }
+  const existsAsync = async (path) => {
+    try {
+      await stat(path)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const statSizeAsync = async (path) => {
+    try {
+      return (await stat(path)).size
+    } catch (error) {
+      if (error?.code === 'ENOENT') return 0
+      throw error
+    }
+  }
   const topicNames = (scope) => {
     const dir = dirOf(scope)
     try {
       return readdirSync(dir).filter(name => name.endsWith('.md') && name !== MAIN).map(name => name.slice(0, -3)).sort()
+    } catch (error) {
+      if (error?.code === 'ENOENT') return []
+      return unreadable(dir, error)
+    }
+  }
+  const topicNamesAsync = async (scope) => {
+    const dir = dirOf(scope)
+    try {
+      return (await readdir(dir)).filter(name => name.endsWith('.md') && name !== MAIN).map(name => name.slice(0, -3)).sort()
     } catch (error) {
       if (error?.code === 'ENOENT') return []
       return unreadable(dir, error)
@@ -165,6 +233,16 @@ export function install(rt) {
       return { topic, file, path: join(dir, file), content, ...parseMemory(content) }
     })
   }
+  const loadScopeAsync = async (scope) => {
+    const dir = dirOf(scope)
+    const names = await topicNamesAsync(scope)
+    return mapLimited([undefined, ...names], MEMORY_IO_CONCURRENCY, async (topic) => {
+      const file = topic === undefined ? MAIN : `${topic}.md`
+      const path = join(dir, file)
+      const content = await readTextAsync(path)
+      return { topic, file, path, content, ...parseMemory(content) }
+    })
+  }
   // Recall runs on every step, and a Bot may search on every turn, so each file is kept
   // parsed and tokenized until it changes. The file is looked at before it is read: a
   // write in between is read again on the next call instead of being kept under the old
@@ -173,9 +251,18 @@ export function install(rt) {
   const mainCache = new Map()
   const revisionOf = (path) => {
     try {
-      const stat = statSync(path, { bigint: true, throwIfNoEntry: false })
-      return stat === undefined ? undefined : `${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+      const s = statSync(path, { bigint: true, throwIfNoEntry: false })
+      return s === undefined ? undefined : `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
     } catch (error) {
+      return unreadable(path, error)
+    }
+  }
+  const revisionOfAsync = async (path) => {
+    try {
+      const s = await stat(path, { bigint: true })
+      return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined
       return unreadable(path, error)
     }
   }
@@ -189,17 +276,70 @@ export function install(rt) {
     const parsed = { topic, file, path, content, ...parseMemory(content) }
     return { revision, entries: parsed.entries.map(entry => ({ ...entry, file: parsed })).map(entry => ({ ...entry, words: entryWords(entry) })) }
   }
+  const parsedFileAsync = async (dir, topic, cached) => {
+    const file = topic === undefined ? MAIN : `${topic}.md`
+    const path = join(dir, file)
+    const revision = await revisionOfAsync(path)
+    if (revision === undefined) return undefined
+    if (cached?.revision === revision) return cached
+    const content = await readTextAsync(path)
+    const parsed = { topic, file, path, content, ...parseMemory(content) }
+    return { revision, entries: parsed.entries.map(entry => ({ ...entry, file: parsed })).map(entry => ({ ...entry, words: entryWords(entry) })) }
+  }
+  const EMPTY_ENTRIES = []
   const recallEntries = (scope, names = topicNames(scope)) => {
     const dir = dirOf(scope)
-    const cached = recallCache.get(dir)
+    if (names.length === 0) {
+      recallCache.delete(dir)
+      return EMPTY_ENTRIES
+    }
+    const prev = recallCache.get(dir)
+    const prevTopics = prev?.topics
+    let unchanged = prevTopics !== undefined && prevTopics.size === names.length
     const topics = new Map()
     for (const topic of names) {
-      const parsed = parsedFile(dir, topic, cached?.get(topic))
+      const prevParsed = prevTopics?.get(topic)
+      const parsed = parsedFile(dir, topic, prevParsed)
+      if (!prevTopics?.has(topic) || parsed !== prevParsed) unchanged = false
       if (parsed !== undefined) topics.set(topic, parsed)
     }
-    if (topics.size === 0) recallCache.delete(dir)
-    else recallCache.set(dir, topics)
-    return [...topics.values()].flatMap(parsed => parsed.entries)
+    if (unchanged) return prev.entries
+    if (topics.size === 0) {
+      recallCache.delete(dir)
+      return EMPTY_ENTRIES
+    }
+    const entries = [...topics.values()].flatMap(parsed => parsed.entries)
+    recallCache.set(dir, { topics, entries })
+    return entries
+  }
+  const recallEntriesAsync = async (scope, providedNames) => {
+    const dir = dirOf(scope)
+    const names = providedNames ?? await topicNamesAsync(scope)
+    if (names.length === 0) {
+      recallCache.delete(dir)
+      return EMPTY_ENTRIES
+    }
+    const prev = recallCache.get(dir)
+    const prevTopics = prev?.topics
+    const loaded = await mapLimited(names, MEMORY_IO_CONCURRENCY, async (topic) => {
+      const prevParsed = prevTopics?.get(topic)
+      const parsed = await parsedFileAsync(dir, topic, prevParsed)
+      return { topic, prevParsed, parsed }
+    })
+    let unchanged = prevTopics !== undefined && prevTopics.size === names.length
+    const topics = new Map()
+    for (const { topic, prevParsed, parsed } of loaded) {
+      if (!prevTopics?.has(topic) || parsed !== prevParsed) unchanged = false
+      if (parsed !== undefined) topics.set(topic, parsed)
+    }
+    if (unchanged) return prev.entries
+    if (topics.size === 0) {
+      recallCache.delete(dir)
+      return EMPTY_ENTRIES
+    }
+    const entries = [...topics.values()].flatMap(parsed => parsed.entries)
+    recallCache.set(dir, { topics, entries })
+    return entries
   }
   // Every entry of a scope, MEMORY.md first, read in loadScope's order so an unreadable
   // file fails the same way.
@@ -211,17 +351,33 @@ export function install(rt) {
     else mainCache.set(dir, main)
     return [...(main?.entries ?? []), ...recallEntries(scope, names)]
   }
+  const searchEntriesAsync = async (scope) => {
+    const dir = dirOf(scope)
+    const names = await topicNamesAsync(scope)
+    const main = await parsedFileAsync(dir, undefined, mainCache.get(dir))
+    if (main === undefined) mainCache.delete(dir)
+    else mainCache.set(dir, main)
+    const topics = await recallEntriesAsync(scope, names)
+    return [...(main?.entries ?? []), ...topics]
+  }
   const mainLimit = scope => state.prefs.memoryLimits?.[scope.kind] ?? MEMORY_LIMITS[scope.kind]
   const fileName = file => (file.topic === undefined ? MAIN : `topic [[${file.topic}]]`)
 
-  async function writeText(path, text) {
+  async function writeText(path, text, check) {
     await mkdir(dirname(path), { recursive: true })
     // The temporary name sits next to the file and stays short however long the
     // file's own name is: a legal name near the system's per-name limit must
     // still write, and one made of the whole path would not.
     const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
     await writeFile(temp, text, 'utf8')
-    await replaceFile(temp, path)
+    if (check === undefined) return replaceFile(temp, path)
+    try {
+      check()
+      await replaceFile(temp, path, check)
+    } catch (error) {
+      await unlink(temp).catch(() => {})
+      throw error
+    }
   }
   let writing = Promise.resolve()
   const queued = (job) => {
@@ -246,21 +402,40 @@ export function install(rt) {
 
   const writeStep = (path, text) => ({ action: 'write', path: relativePath(root, path), text })
   const removeStep = path => ({ action: 'remove', path: relativePath(root, path) })
+  const appendStep = (path, text, offset) => ({ action: 'append', path: relativePath(root, path), text, offset })
+  const truncateStep = (path, offset) => ({ action: 'truncate', path: relativePath(root, path), offset })
 
-  // The files of a change, in the order they are written.
+  // The files of a change, in the order they are written. Every action is idempotent so
+  // recovering an interrupted change produces the exact same bytes on disk.
   async function applySteps(steps) {
     for (const step of steps) {
       const path = inside(root, step.path)
-      if (step.action === 'remove') await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
-      else await writeText(path, step.text)
+      if (step.action === 'remove') {
+        await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
+      } else if (step.action === 'append') {
+        await mkdir(dirname(path), { recursive: true })
+        const size = await statSizeAsync(path)
+        if (size < step.offset) throw new Error(`Cannot append to ${step.path} at offset ${step.offset}: file size is ${size}`)
+        if (size > step.offset) await truncate(path, step.offset)
+        await appendFile(path, step.text, 'utf8')
+      } else if (step.action === 'truncate') {
+        if (step.offset === 0) {
+          await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
+        } else {
+          const size = await statSizeAsync(path)
+          if (size > step.offset) await truncate(path, step.offset)
+        }
+      } else {
+        await writeText(path, step.text)
+      }
     }
   }
 
   // The change log as it is. A log that cannot be read stops the memory: it is what
   // says what was done.
-  function readJournal(path) {
+  async function readJournalAsync(path) {
     try {
-      return readFileSync(path, 'utf8')
+      return await readFile(path, 'utf8')
     } catch (error) {
       if (error?.code === 'ENOENT') return ''
       unreadable(path, error)
@@ -271,23 +446,23 @@ export function install(rt) {
   // row and what follows it. Every write finishes an interrupted change first, so the
   // row of a change that is finished twice is the last one in its log, and a half row
   // can only be at the end. The log only grows, so a write does not read all of it.
-  function journalTail(path) {
-    let fd
+  async function journalTailAsync(path) {
+    let fh
     try {
-      fd = openSync(path, 'r')
+      fh = await openFile(path, 'r')
     } catch (error) {
       if (error?.code === 'ENOENT') return { start: 0, text: '' }
       unreadable(path, error)
     }
     try {
-      const size = fstatSync(fd).size
+      const { size } = await fh.stat()
       for (let length = JOURNAL_TAIL_BYTES; ; length *= 2) {
         const start = Math.max(0, size - length)
         const bytes = Buffer.alloc(size - start)
         for (let at = 0; at < bytes.length;) {
-          const read = readSync(fd, bytes, at, bytes.length - at, start + at)
-          if (read === 0) break
-          at += read
+          const { bytesRead } = await fh.read(bytes, at, bytes.length - at, start + at)
+          if (bytesRead === 0) break
+          at += bytesRead
         }
         const last = bytes.lastIndexOf(0x0a)
         // A newline byte is never part of a longer character, so cutting after one
@@ -299,7 +474,7 @@ export function install(rt) {
     } catch (error) {
       unreadable(path, error)
     } finally {
-      closeSync(fd)
+      await fh.close().catch(() => {})
     }
   }
 
@@ -332,63 +507,470 @@ export function install(rt) {
   // are whole, and the row after it starts on a line of its own.
   async function journalRow(row) {
     const { path, torn } = journalFor(row.scope, row.op)
-    const { start, text } = journalTail(path)
-    if (journalled(text, row.id)) return false
+    const { start, text } = await journalTailAsync(path)
+    if (journalled(text, row.id)) {
+      rememberRow(row)
+      return false
+    }
     const cut = text.lastIndexOf('\n') + 1
     const half = text.slice(cut)
     const line = JSON.stringify(row)
-    mkdirSync(dirname(path), { recursive: true })
-    rememberRow(row)
+    await mkdir(dirname(path), { recursive: true })
     if (half === '') {
       await appendFile(path, `${line}\n`, 'utf8')
+      rememberRow(row)
       return true
     }
     if (whole(half)) {
       // A whole row that lost its newline: it is ended, and the row after it starts
       // on a line of its own.
       await appendFile(path, `\n${line}\n`, 'utf8')
+      rememberRow(row)
       return true
     }
     await appendFile(torn, `${half}\n`, 'utf8')
-    truncateSync(path, start + Buffer.byteLength(text.slice(0, cut), 'utf8'))
+    await truncate(path, start + Buffer.byteLength(text.slice(0, cut), 'utf8'))
     await appendFile(path, `${line}\n`, 'utf8')
+    rememberRow(row)
     return true
+  }
+
+  // Strictly monotonic ISO timestamps for published rows so rapid back-to-back
+  // writes never collapse onto the same millisecond watermark.
+  let lastPublishMs = 0
+  const nextRowTime = () => {
+    const ms = Math.max(Date.now(), lastPublishMs + 1)
+    lastPublishMs = ms
+    return new Date(ms).toISOString()
   }
 
   // Recent changes, for the memory updates a running conversation gets.
   const recentRows = []
-  const tailsRead = new Set()
+  const recentRowIds = new Set()
+  let recentRowsEvicted = false
+  /** @type {Map<string, {ino: bigint, offset: number, size: bigint, mtimeNs: bigint, truncated: boolean, minTime: string | undefined}>} */
+  const tailsRead = new Map()
+  const cmpRowTime = (a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0)
   const rememberRow = (row) => {
-    if (recentRows.some(known => known.id === row.id)) return
+    if (recentRowIds.has(row.id)) return
+    recentRowIds.add(row.id)
+    const ms = Date.parse(row.time)
+    if (Number.isFinite(ms) && ms <= Date.now() + 60_000) lastPublishMs = Math.max(lastPublishMs, ms)
     recentRows.push(row)
-    recentRows.sort((a, b) => String(a.time).localeCompare(String(b.time)))
-    if (recentRows.length > RECENT_ROWS_MAX) recentRows.splice(0, recentRows.length - RECENT_ROWS_MAX)
+    if (recentRows.length > 1 && cmpRowTime(recentRows[recentRows.length - 2], row) > 0) recentRows.sort(cmpRowTime)
+    if (recentRows.length > RECENT_ROWS_MAX) {
+      for (const dropped of recentRows.splice(0, recentRows.length - RECENT_ROWS_MAX)) recentRowIds.delete(dropped.id)
+      recentRowsEvicted = true
+    }
   }
+  // Opens a regular file for reading; checks `statSync` first so a directory at
+  // `path` reports `EISDIR` consistently across POSIX and Windows (where `openSync`
+  // on a directory otherwise throws `EPERM`).
+  function openReadableFile(path) {
+    let stat
+    try {
+      stat = statSync(path, { throwIfNoEntry: false })
+    } catch (error) {
+      unreadable(path, error)
+    }
+    if (stat === undefined) return undefined
+    if (stat.isDirectory()) unreadable(path, Object.assign(new Error('EISDIR: illegal operation on a directory, read'), { code: 'EISDIR' }))
+    try {
+      return openSync(path, 'r')
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined
+      unreadable(path, error)
+    }
+  }
+  function readBufferFrom(path, offset, length) {
+    if (length <= 0) return Buffer.alloc(0)
+    const fd = openReadableFile(path)
+    if (fd === undefined) return undefined
+    try {
+      const buf = Buffer.alloc(length)
+      let at = 0
+      while (at < length) {
+        const read = readSync(fd, buf, at, length - at, offset + at)
+        if (read === 0) break
+        at += read
+      }
+      return buf.subarray(0, at)
+    } catch (error) {
+      unreadable(path, error)
+    } finally {
+      closeSync(fd)
+    }
+  }
+
   function readTail(path) {
-    if (tailsRead.has(path)) return
-    tailsRead.add(path)
-    for (const line of readJournal(path).slice(-RECENT_TAIL_CHARS).split('\n')) {
+    let stat
+    try {
+      stat = statSync(path, { bigint: true, throwIfNoEntry: false })
+    } catch (error) {
+      unreadable(path, error)
+    }
+    if (stat === undefined) {
+      tailsRead.delete(path)
+      return
+    }
+    if (stat.isDirectory()) unreadable(path, Object.assign(new Error('EISDIR: illegal operation on a directory, read'), { code: 'EISDIR' }))
+    const prev = tailsRead.get(path)
+    if (prev !== undefined && prev.ino === stat.ino && prev.size === stat.size && prev.mtimeNs === stat.mtimeNs) return
+    const size = Number(stat.size)
+    const sameFile = prev !== undefined && prev.ino === stat.ino && size >= prev.offset
+    let start
+    let truncated
+    let minTime
+    if (sameFile && size - prev.offset <= RECENT_TAIL_CHARS) {
+      start = prev.offset
+      truncated = prev.truncated
+      minTime = prev.minTime
+    } else {
+      start = Math.max(0, size - RECENT_TAIL_CHARS)
+      truncated = start > 0
+      minTime = undefined
+    }
+    const buf = readBufferFrom(path, start, size - start)
+    if (buf === undefined) {
+      tailsRead.delete(path)
+      return
+    }
+    let sliceStart = 0
+    if (start > 0 && !sameFile) {
+      const firstNl = buf.indexOf(0x0a)
+      sliceStart = firstNl === -1 ? buf.length : firstNl + 1
+    } else if (start > 0 && size - prev.offset > RECENT_TAIL_CHARS) {
+      const firstNl = buf.indexOf(0x0a)
+      sliceStart = firstNl === -1 ? buf.length : firstNl + 1
+    }
+    const lastNl = buf.lastIndexOf(0x0a)
+    const parseLine = (line) => {
+      if (line === '') return
       try {
         const row = JSON.parse(line)
-        if (typeof row?.id === 'string' && typeof row.time === 'string') rememberRow(row)
+        if (typeof row?.id === 'string' && typeof row.time === 'string') {
+          rememberRow(row)
+          if (minTime === undefined || row.time < minTime) minTime = row.time
+        }
       } catch { /* a line cut by the tail, or half-written */ }
     }
+    if (lastNl >= sliceStart) {
+      for (const line of buf.subarray(sliceStart, lastNl).toString('utf8').split('\n')) parseLine(line)
+    }
+    // Peek any unterminated trailing bytes without advancing `offset` past them:
+    // a complete line missing `\n` is observed immediately, while a partial concurrent
+    // append will be re-read from `offset` once its writer finishes the line.
+    const trailStart = lastNl >= sliceStart ? lastNl + 1 : sliceStart
+    if (trailStart < buf.length) parseLine(buf.subarray(trailStart).toString('utf8'))
+    const nextOffset = lastNl >= sliceStart ? start + lastNl + 1 : start
+    tailsRead.set(path, { ino: stat.ino, offset: nextOffset, size: stat.size, mtimeNs: stat.mtimeNs, truncated, minTime })
+  }
+  const needsFullScan = (paths, earliestNeeded) => {
+    if (recentRowsEvicted && (recentRows.length === 0 || earliestNeeded <= recentRows[0].time)) return true
+    for (const path of paths) {
+      const state = tailsRead.get(path)
+      if (state?.truncated === true && (state.minTime === undefined || earliestNeeded <= state.minTime)) return true
+    }
+    return false
+  }
+
+  async function openReadableFileAsync(path) {
+    let s
+    try {
+      s = await stat(path)
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined
+      unreadable(path, error)
+    }
+    if (s.isDirectory()) unreadable(path, Object.assign(new Error('EISDIR: illegal operation on a directory, read'), { code: 'EISDIR' }))
+    try {
+      return await openFile(path, 'r')
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined
+      unreadable(path, error)
+    }
+  }
+  async function readBufferFromAsync(path, offset, length) {
+    if (length <= 0) return Buffer.alloc(0)
+    const fh = await openReadableFileAsync(path)
+    if (fh === undefined) return undefined
+    try {
+      const buf = Buffer.alloc(length)
+      let at = 0
+      while (at < length) {
+        const { bytesRead } = await fh.read(buf, at, length - at, offset + at)
+        if (bytesRead === 0) break
+        at += bytesRead
+      }
+      return buf.subarray(0, at)
+    } catch (error) {
+      unreadable(path, error)
+    } finally {
+      await fh.close().catch(() => {})
+    }
+  }
+
+  async function readTailAsync(path) {
+    let s
+    try {
+      s = await stat(path, { bigint: true })
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        tailsRead.delete(path)
+        return
+      }
+      unreadable(path, error)
+    }
+    if (s.isDirectory()) unreadable(path, Object.assign(new Error('EISDIR: illegal operation on a directory, read'), { code: 'EISDIR' }))
+    const prev = tailsRead.get(path)
+    if (prev !== undefined && prev.ino === s.ino && prev.size === s.size && prev.mtimeNs === s.mtimeNs) return
+    const size = Number(s.size)
+    const sameFile = prev !== undefined && prev.ino === s.ino && size >= prev.offset
+    let start
+    let truncated
+    let minTime
+    if (sameFile && size - prev.offset <= RECENT_TAIL_CHARS) {
+      start = prev.offset
+      truncated = prev.truncated
+      minTime = prev.minTime
+    } else {
+      start = Math.max(0, size - RECENT_TAIL_CHARS)
+      truncated = start > 0
+      minTime = undefined
+    }
+    const buf = await readBufferFromAsync(path, start, size - start)
+    if (buf === undefined) {
+      tailsRead.delete(path)
+      return
+    }
+    let sliceStart = 0
+    if (start > 0 && !sameFile) {
+      const firstNl = buf.indexOf(0x0a)
+      sliceStart = firstNl === -1 ? buf.length : firstNl + 1
+    } else if (start > 0 && size - prev.offset > RECENT_TAIL_CHARS) {
+      const firstNl = buf.indexOf(0x0a)
+      sliceStart = firstNl === -1 ? buf.length : firstNl + 1
+    }
+    const lastNl = buf.lastIndexOf(0x0a)
+    const parseLine = (line) => {
+      if (line === '') return
+      try {
+        const row = JSON.parse(line)
+        if (typeof row?.id === 'string' && typeof row.time === 'string') {
+          rememberRow(row)
+          if (minTime === undefined || row.time < minTime) minTime = row.time
+        }
+      } catch { /* a line cut by the tail, or half-written */ }
+    }
+    if (lastNl >= sliceStart) {
+      for (const line of buf.subarray(sliceStart, lastNl).toString('utf8').split('\n')) parseLine(line)
+    }
+    const trailStart = lastNl >= sliceStart ? lastNl + 1 : sliceStart
+    if (trailStart < buf.length) parseLine(buf.subarray(trailStart).toString('utf8'))
+    const nextOffset = lastNl >= sliceStart ? start + lastNl + 1 : start
+    tailsRead.set(path, { ino: s.ino, offset: nextOffset, size: s.size, mtimeNs: s.mtimeNs, truncated, minTime })
+  }
+
+  // Read paths for a Bot's journals: includes legacy per-Bot journal.jsonl read-only
+  // after toggling a private Bot back to public so history and updates stay continuous.
+  function botJournalPaths(botId) {
+    const paths = new Set([journalPath])
+    if (botId !== undefined) {
+      paths.add(journalFor(scopeKey(ownScope(botId)), 'read').path)
+      const ownLog = join(dirOf(ownScope(botId)), 'journal.jsonl')
+      if (existsSync(ownLog)) paths.add(ownLog)
+    }
+    return [...paths]
+  }
+  async function botJournalPathsAsync(botId) {
+    const paths = new Set([journalPath])
+    if (botId !== undefined) {
+      paths.add(journalFor(scopeKey(ownScope(botId)), 'read').path)
+      const ownLog = join(dirOf(ownScope(botId)), 'journal.jsonl')
+      if (await existsAsync(ownLog)) paths.add(ownLog)
+    }
+    return [...paths]
   }
 
   // Whether anything but a tidy changed a memory after a time.
   function changedSince(key, time) {
-    readTail(journalPath)
     const botId = key.startsWith('bot:') ? key.slice(4) : undefined
-    if (botId !== undefined) readTail(journalFor(key, 'read').path)
+    for (const path of botJournalPaths(botId)) readTail(path)
     return recentRows.some(row => row.scope === key && (time === undefined || row.time > time) && row.op !== 'tidy' && row.op !== 'tidy-undo')
   }
+  async function changedSinceAsync(key, time) {
+    const botId = key.startsWith('bot:') ? key.slice(4) : undefined
+    const paths = await botJournalPathsAsync(botId)
+    await Promise.all(paths.map(path => readTailAsync(path)))
+    return recentRows.some(row => row.scope === key && (time === undefined || row.time > time) && row.op !== 'tidy' && row.op !== 'tidy-undo')
+  }
+
+  // ---------------------------------------------------------------------------
+  // The re-add guard.
+  //
+  // An entry memory dropped — removed, or retired by a tidy — is not silently
+  // re-added within a window. Without it, an injection that lands in memory once
+  // is permanent in effect: the user removes it, the next review of the same
+  // poisoned lines saves it again, and the removal undoes nothing. The guard
+  // scans the scope's own change logs (and its retired.jsonl, where tidy batches
+  // keep their soft archive) for what left within the window, and an automated
+  // write too close to one of those texts is refused. The user's own writes —
+  // the memory panel, a restore, a move — never face it: an explicit user action
+  // is exactly the override the guard leaves open. The scan is read-only evidence
+  // and advisory: a log it cannot read yields no evidence, and the write then
+  // faces the real failure the same way it would without the guard, so a broken
+  // log can never make the guard itself the thing that breaks memory.
+
+  // The cutoff is bucketed to the hour so the scan cache holds across the writes
+  // of one hour; the guard's window is days, so an hour of slack is no gap.
+  const readdCutoff = () => {
+    const windowMs = typeof config.memoryReaddGuardMs === 'number' ? config.memoryReaddGuardMs : READD_WINDOW_MS
+    return new Date(Math.floor((Date.now() - windowMs) / 3_600_000) * 3_600_000).toISOString()
+  }
+
+  // The rows of one JSONL log back to the cutoff, newest first. Reads back from
+  // the end, doubling until one whole row older than the cutoff is in, bounded by
+  // READD_SCAN_MAX_BYTES. Append-only order makes the cutoff meaningful; a row
+  // without a time or written out of order is kept as fresh evidence, erring on
+  // the side of the guard.
+  async function rowsToCutoffAsync(path, cutoff) {
+    let size
+    try {
+      const s = await stat(path)
+      if (s.isDirectory()) return []
+      size = s.size
+    } catch {
+      return []
+    }
+    if (size === 0) return []
+    let bytes = READD_SCAN_CHUNK
+    for (;;) {
+      const start = Math.max(0, size - bytes)
+      const buf = await readBufferFromAsync(path, start, size - start)
+      if (buf === undefined) return []
+      const firstNl = buf.indexOf(0x0a)
+      const body = start === 0 ? buf : (firstNl === -1 ? Buffer.alloc(0) : buf.subarray(firstNl + 1))
+      const rows = []
+      let older = false
+      for (const line of body.toString('utf8').split('\n')) {
+        if (line === '') continue
+        try {
+          const row = JSON.parse(line)
+          if (row === null || typeof row !== 'object') continue
+          if (typeof row.time === 'string' && row.time !== '' && row.time < cutoff) older = true
+          rows.push(row)
+        } catch { /* a line cut by the scan or half-written */ }
+      }
+      if (older || start === 0) return rows.reverse()
+      if (bytes >= Math.min(READD_SCAN_MAX_BYTES, size)) return rows.reverse()
+      bytes = Math.min(bytes * 2, READD_SCAN_MAX_BYTES, size)
+    }
+  }
+
+  /** @type {Map<string, {sig: string, window: string, entries: Array<{text: string, mergedInto?: string}>}>} */
+  const droppedCache = new Map()
+  const signatureOfAsync = async (path) => {
+    try {
+      const s = await stat(path, { bigint: true })
+      return s.isDirectory() ? undefined : `${s.ino}:${s.size}:${s.mtimeNs}`
+    } catch {
+      return undefined
+    }
+  }
+
+  async function droppedInFileAsync(path, cutoff, kind, key) {
+    const sig = await signatureOfAsync(path)
+    if (sig === undefined) return []
+    const cached = droppedCache.get(`${path}::${key ?? ''}`)
+    if (cached?.sig === sig && cached.window === cutoff) return cached.entries
+    let scanned = []
+    try {
+      scanned = await rowsToCutoffAsync(path, cutoff)
+    } catch { /* advisory evidence: a log that cannot be read yields none */ }
+    const restored = new Set()
+    for (const row of scanned) if (typeof row.restored === 'string') restored.add(row.restored)
+    const fresh = row => typeof row.time !== 'string' || row.time === '' || row.time >= cutoff
+    const entries = []
+    const note = (raw, mergedInto) => {
+      if (typeof raw !== 'string') return
+      const { text } = splitMeta(String(raw).replace(/^\s*[-*]\s+/, ''))
+      if (text !== '') entries.push({ text, mergedInto })
+    }
+    if (kind === 'retired') {
+      const nextTarget = new Map()
+      const resolveTarget = (id) => {
+        let cur = id
+        const seen = new Set()
+        while (nextTarget.has(cur)) {
+          if (seen.has(cur)) return undefined
+          seen.add(cur)
+          const next = nextTarget.get(cur)
+          if (next === null) return undefined
+          cur = next
+        }
+        return cur
+      }
+      for (const row of scanned) {
+        if (!fresh(row)) continue
+        const raw = typeof row.line === 'string' ? row.line : undefined
+        const parsed = raw === undefined ? undefined : splitMeta(String(raw).replace(/^\s*[-*]\s+/, ''))
+        const sourceId = parsed !== undefined && parsed.text !== '' ? entryId(parsed) : undefined
+        if (row.why === 'ended') {
+          if (sourceId !== undefined) nextTarget.set(sourceId, null)
+          continue
+        }
+        if (row.why === 'merged' && typeof row.into === 'string' && row.into !== '') {
+          note(raw, resolveTarget(row.into))
+          if (sourceId !== undefined && sourceId !== row.into) nextTarget.set(sourceId, row.into)
+        } else {
+          note(raw, undefined)
+          if (sourceId !== undefined) nextTarget.set(sourceId, null)
+        }
+      }
+    } else {
+      for (const row of scanned) {
+        if (row.op !== 'remove' || !fresh(row) || restored.has(row.id)) continue
+        if (key !== undefined && row.scope !== undefined && row.scope !== key) continue
+        note(row.before, undefined)
+      }
+    }
+    if (droppedCache.size > 64) droppedCache.clear()
+    droppedCache.set(`${path}::${key ?? ''}`, { sig, window: cutoff, entries })
+    return entries
+  }
+
+  async function droppedEntriesAsync(scope) {
+    if (config.memoryReaddGuard === false) return []
+    const cutoff = readdCutoff()
+    const key = scopeKey(scope)
+    const paths = new Set(await botJournalPathsAsync(key.startsWith('bot:') ? key.slice(4) : undefined))
+    const retired = join(dirOf(scope), 'retired.jsonl')
+    const tasks = [
+      ...[...paths].map(path => droppedInFileAsync(path, cutoff, 'journal', path === journalPath ? key : undefined).catch(() => [])),
+      droppedInFileAsync(retired, cutoff, 'retired').catch(() => []),
+    ]
+    return (await Promise.all(tasks)).flat()
+  }
+
+  async function readdGuardedAsync(scope, text, { liveInputs } = {}) {
+    const inputs = Array.isArray(liveInputs) ? liveInputs : []
+    for (const dropped of await droppedEntriesAsync(scope)) {
+      if (!readdMatch(text, dropped.text)) continue
+      if (dropped.mergedInto !== undefined && inputs.some(input => input.id === dropped.mergedInto && readdMatch(input.text, dropped.text))) continue
+      return dropped.text
+    }
+    return undefined
+  }
+  const readdRefusal = dropped => Object.assign(new Error(
+    `This closely matches "${String(dropped).slice(0, READD_CLIP)}", which memory dropped within the last 14 days. Memory does not silently re-add what was removed; the user can restore it from the memory panel's change history, or save it as a new entry there.`),
+    { code: RECENT_REMOVAL })
 
   // Publishes a change: the files it touches, then the row that goes with it in the
   // change log. A change that cannot be published stays pending: the record is left
   // behind, and the change is finished before memory is read or written again.
   // A move or tidy can change the resident entries even when its journal row
   // describes a topic or an entire batch. Record the actual change once here.
-  function mainChanges(scope, steps, row) {
+  async function mainChangesAsync(scope, steps, row) {
     const path = join(dirOf(journalScope(scope)), MAIN)
     const step = steps.findLast(item => item.path === relativePath(root, path))
     if (step === undefined) return undefined
@@ -396,7 +978,7 @@ export function install(rt) {
       const { lines, entries } = parseMemory(content)
       return Map.groupBy(entries.map(entry => ({ ...entry, raw: lines[entry.line] })), entryId)
     }
-    const before = byId(readText(path))
+    const before = byId(await readTextAsync(path))
     const after = byId(step.text)
     const changes = [...new Set([...before.keys(), ...after.keys()])].flatMap((id) => {
       // Older entries derive a short id from their text, so several can share one.
@@ -414,17 +996,44 @@ export function install(rt) {
     return changes
   }
 
-  async function publish({ op, scope, steps, row }) {
+  async function publish({ op, scope, steps, row, signal, pin }) {
+    const roomId = scope.startsWith('group:') ? scope.slice(6) : roomIdOf(row.session)
+    if (roomId !== undefined) {
+      const introduced = [row.actorName]
+      if (pin === undefined) introduced.push(row.after)
+      else {
+        const previous = splitMeta(row.before)
+        const next = splitMeta(row.after)
+        if (previous.meta.id !== next.meta.id) introduced.push(next.meta.id)
+        if (previous.meta.pinned !== next.meta.pinned) introduced.push(next.meta.pinned)
+      }
+      for (const step of steps) {
+        if (step.action !== 'write' || !step.path.endsWith('.md')) continue
+        const path = inside(root, step.path)
+        const previous = Map.groupBy((await readTextAsync(path)).split('\n'), line => line)
+        if (!await existsAsync(path)) introduced.push(basename(path))
+        for (const line of step.text.split('\n')) {
+          if (previous.get(line)?.pop()) continue
+          if (pin !== undefined && line === row.after && basename(path) === row.file && previous.get(row.before)?.pop()) continue
+          introduced.push(line)
+        }
+      }
+      await checkGroupMemoryWrite(groupScope(roomId), introduced)
+    }
     const id = randomUUID()
-    const time = new Date().toISOString()
-    const record = pendingRecord({ id, time, op, scope, steps, row: { ...row, mainChanges: mainChanges(scope, steps, row) } })
+    const time = nextRowTime()
+    const record = pendingRecord({ id, time, op, scope, steps, row: { ...row, mainChanges: await mainChangesAsync(scope, steps, row) } })
     // The record has to be readable back, so its size is checked before the change
     // is accepted: a record that cannot be read would stop the memory for good.
     const text = serializePending(record)
-    await writeText(pendingPath(root), text)
+    await writeText(pendingPath(root), text, signal === undefined ? undefined : () => {
+      signal.throwIfAborted()
+      if (!reviewOn()) throw new DOMException('Automatic memory review is off', 'AbortError')
+    })
     try {
       await applySteps(steps)
       await journalRow(record.row)
+      droppedCache.clear()
       await unlink(pendingPath(root)).catch(error => { if (error?.code !== 'ENOENT') throw error })
     } catch (error) {
       rt.warn('ds-bot: memory change %s is pending: %s', id, error)
@@ -437,10 +1046,11 @@ export function install(rt) {
   // its row is not written twice.
   async function recoverPending() {
     if (rt.readOnly() !== undefined) return
-    const record = readPending(root)
+    const record = await readPendingAsync(root)
     if (record === undefined) return
     await applySteps(record.steps)
     await journalRow(record.row)
+    droppedCache.clear()
     await unlink(pendingPath(root)).catch(error => { if (error?.code !== 'ENOENT') throw error })
   }
 
@@ -450,12 +1060,36 @@ export function install(rt) {
   // A read waits for the writer's line, so it reads files that are whole.
   const settled = (read) => queued(async () => {
     await recoverPending()
-    return read()
+    return await read()
   })
 
-  // A change that was interrupted is finished when the host starts.
+  // A change that was interrupted is finished when the host starts, and orphaned
+  // snapshots from settled tasks or retired segments are pruned once loaded.
+  let snapshotPruneStopped = false
+  /** @type {Set<Promise<unknown>>} */
+  const activePrunes = new Set()
+  // Per-session-stem serialization for snapshot `.md` / `.seen` disk mutations so
+  // `pruneSnapshotsAsync()` never unlinks a snapshot concurrently being written or activated.
+  /** @type {Map<string, Promise<unknown>>} */
+  const snapshotOps = new Map()
+  const pruneInBackground = () => pruneSnapshotsAsync().catch(error => rt.warn('ds-bot: memory snapshot cleanup failed: %s', error))
   ctx.effect(() => {
-    void rt.load().then(() => recover()).catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
+    void rt.load().then(async () => {
+      if (snapshotPruneStopped) return
+      await recover()
+      if (snapshotPruneStopped) return
+      await pruneInBackground()
+    }).catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
+    const timer = setInterval(() => void pruneInBackground(), SNAPSHOT_PRUNE_MS)
+    timer.unref?.()
+    return async () => {
+      snapshotPruneStopped = true
+      clearInterval(timer)
+      await Promise.allSettled([...activePrunes, ...snapshotOps.values()])
+      if (activePrunes.size > 0 || snapshotOps.size > 0) {
+        await Promise.allSettled([...activePrunes, ...snapshotOps.values()])
+      }
+    }
   }, 'ds-bot: memory recovery')
 
   // Checked when the write runs: a Bot or group chat deleted after the write was
@@ -497,9 +1131,10 @@ export function install(rt) {
     return { scope: ownScope(bot.id) }
   }
   function writeDenied(scope, botId) {
-    if (scope.kind === 'team') return writesTeam(botId) ? undefined : 'Only Main Bots and group admins write the team memory. Tell a Main Bot with message_bot what the team should know.'
+    if (scope.kind === 'team') return writesTeam(botId) ? undefined : 'Only Main Bots and group admins write the team memory. Ask a Main Bot with delegate_work what the team should know.'
     if (scope.kind === 'group') return rt.roomOf(scope.roomId)?.members.includes(botId) ? undefined : 'Only the members of a group chat write its memory.'
-    if (scope.botId !== botId && !rt.isMain(botId)) return 'Only a Main Bot can change another Bot\'s memory. Use message_bot to tell that Bot instead.'
+    if (scope.botId !== botId && rt.isPrivate(scope.botId)) return 'That Bot is private. Ask the user to share what you need.'
+    if (scope.botId !== botId && !rt.isMain(botId)) return 'Only a Main Bot can change another Bot\'s memory. Use delegate_work or note_bot to tell that Bot instead.'
     return undefined
   }
   const labelOf = (scope, botId) => (scope.kind === 'team' ? 'the team memory' : scope.kind === 'group' ? 'the group memory' : scope.botId === botId ? 'your memory' : `${rt.botOf(scope.botId)?.name ?? 'that Bot'}'s memory`)
@@ -512,6 +1147,43 @@ export function install(rt) {
     if (text.length > MEMORY_LIMITS.entry) return `An entry holds at most ${MEMORY_LIMITS.entry} characters; this one has ${text.length}. Keep one fact per entry, or save the details as several entries in a topic.`
     if (secretEntry(text)) return 'This looks like a key, token, password, or ID number, which memory never keeps. Keys go to request_secret.'
     return undefined
+  }
+  const groupMemoryMask = roomId => rt.groupVaultMask?.(rt.sessionOfRoom(rt.roomOf(roomId)))
+  const projectMemory = (roomId, value) => roomId === undefined ? value
+    : rt.redactGroupVault?.(rt.sessionOfRoom(rt.roomOf(roomId)), value) ?? value
+  const memoryMessageKinds = new Set([OWN_MEMORY_SOURCE, GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE])
+  const projectMemoryMessage = (roomId, message) => {
+    if (!memoryMessageKinds.has(message?.source?.kind)) return message
+    const content = Array.isArray(message.content) ? message.content.map(block => {
+      if (block?.type !== 'text') return block
+      const text = projectMemory(roomId, block.text)
+      return text === block.text ? block : { ...block, text }
+    }) : undefined
+    const sections = Array.isArray(message.source.sections) ? message.source.sections.map(section => {
+      if (section === null || typeof section !== 'object') return section
+      const text = projectMemory(roomId, section.text)
+      return text === section.text ? section : { ...section, text }
+    }) : undefined
+    if (!content?.some((block, index) => block !== message.content[index])
+      && !sections?.some((section, index) => section !== message.source.sections[index])) return message
+    return { ...message, ...(content === undefined ? {} : { content }), source: { ...message.source, ...(sections === undefined ? {} : { sections }) } }
+  }
+  const projectMemorySection = (sessionId, text) => {
+    const roomId = roomIdOf(sessionId)
+    if (roomId === undefined) return text
+    const at = [OWN_HEADING, GROUP_HEADING].map(mark => text.indexOf(mark)).filter(index => index >= 0)
+    if (at.length === 0) return text
+    const start = Math.min(...at)
+    return text.slice(0, start) + projectMemory(roomId, text.slice(start))
+  }
+  async function checkGroupMemoryWrite(scope, strings) {
+    if (scope.kind !== 'group') return
+    await rt.loadSecrets?.()
+    if (rt.groupVaultUnavailable?.()) throw Object.assign(new Error('Unlock the vault before changing group memory.'), { code: REFUSED })
+    const mask = groupMemoryMask(scope.roomId)
+    if (mask !== undefined && strings.some(text => typeof text === 'string' && mask(text) !== text)) {
+      throw Object.assign(new Error('Group memory cannot keep vault details.'), { code: REFUSED })
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -569,14 +1241,34 @@ export function install(rt) {
   const movedNote = room => (room.moved.length === 0 ? '' : ` MEMORY.md was at its size, so ${room.moved.length === 1 ? 'its oldest entry' : `its ${room.moved.length} oldest entries`} moved to ${room.topics.map(name => `[[${name}]]`).join(', ')}, where bot_recall finds ${room.moved.length === 1 ? 'it' : 'them'}.`)
   const movedRow = room => (room.moved.length === 0 ? {} : { moved: room.moved, movedTo: room.topics.map(name => `${name}.md`) })
 
-  // The topic an entry goes in. Past the last topic there is none, and the entry goes
-  // to MEMORY.md, which makes room for it.
+  function overflowTopic(files, length) {
+    // Reuse an existing earlier / earlier-N topic with room before opening a new
+    // overflow bucket so topic count never grows past the cap unnecessarily.
+    const existing = files
+      .filter(item => item.topic === OVERFLOW || /^earlier-(?:[2-9]|[1-9]\d+)$/.test(item.topic ?? ''))
+      .sort((a, b) => {
+        const num = name => (name === OVERFLOW ? 1 : Number(name.slice(OVERFLOW.length + 1)))
+        return num(a.topic) - num(b.topic)
+      })
+    const fit = existing.find(file => file.content.length + length + 1 <= MEMORY_LIMITS.topic)
+    if (fit !== undefined) return fit.topic
+    for (let at = 1; ; at += 1) {
+      const name = overflowName(at)
+      if (!files.some(item => item.topic === name)) return name
+    }
+  }
+
+  // The topic an entry goes in. Past the topic cap for a Bot or group, new or full
+  // topics spill into [[earlier]] (or earlier-2, …) instead of resident MEMORY.md.
   function roomInTopic(files, scope, topic, length) {
     if (topic === undefined) return undefined
     for (let at = 1; ; at += 1) {
       const name = at === 1 ? topic : `${topic}-${at}`
       const file = files.find(item => item.topic === name)
-      if (file === undefined) return scope.kind !== 'team' && files.length - 1 >= MEMORY_LIMITS.topics ? undefined : name
+      if (file === undefined) {
+        if (scope.kind !== 'team' && files.length - 1 >= MEMORY_LIMITS.topics) return overflowTopic(files, length)
+        return name
+      }
       if (file.content.length + length + 1 <= MEMORY_LIMITS.topic) return name
     }
   }
@@ -603,35 +1295,59 @@ export function install(rt) {
     })
   }
 
-  async function addEntryNow({ scope, topic, text, meta, actor, label, moving = false }) {
+  // Shared insertion + MEMORY.md overflow helper used by both addEntryNow and
+  // memoryRestore so restoring into a topic (such as earlier.md) sees the newly
+  // inserted line before makeRoom runs and never gets clobbered by overflow writes.
+  function insertWithRoom(files, scope, target, line) {
+    const main = files[0]
+    const base = target.lines.length > 0 ? target.lines : parseMemory(target === main ? EMPTY_MAIN : `# ${target.topic}\n`).lines
+    const written = insertEntry(base, line)
+    const mainLines = main.lines.length > 0 ? main.lines : parseMemory(EMPTY_MAIN).lines
+    // What the overflow writes sees this entry, in case the two are the same topic.
+    const seen = target === main ? files : [...files.filter(file => file !== target), { ...target, ...parseMemory(joinLines(written)), content: joinLines(written) }]
+    const room = makeRoom(seen, scope, target === main ? written : target.topic !== undefined && !main.links.includes(target.topic) ? addLink(mainLines, target.topic) : mainLines, target === main ? line : undefined)
+    const targetRel = relativePath(root, target.path)
+    const roomWritesTarget = room.steps.some(step => step.path === targetRel)
+    const steps = target === main
+      ? [writeStep(main.path, joinLines(room.lines))]
+      : [...(roomWritesTarget ? [] : [writeStep(target.path, joinLines(written))]), ...(room.lines === mainLines ? [] : [writeStep(main.path, joinLines(room.lines))])]
+    return { written, room, steps: [...steps, ...room.steps] }
+  }
+
+  async function addEntryNow({ scope, topic, text, meta, actor, label, moving = false, signal }) {
     writable(scope, actor)
-    const files = loadScope(scope)
+    await checkGroupMemoryWrite(scope, [topic, text])
+    const files = await loadScopeAsync(scope)
     const entries = allEntries(files)
     const same = entries.find(entry => squash(entry.text) === squash(text))
-    const line = formatEntry(text, { id: meta.id ?? newEntryId(entries), ...meta })
+    const rawLine = formatEntry(text, { id: meta.id ?? newEntryId(entries), ...meta })
     if (same !== undefined) {
       // An exact copy lets a move finish after its destination was saved before a restart.
-      if (moving && (formatEntry(same.text, { id: same.meta.id, ...same.meta }) !== line || (scope.kind === 'team' && same.file.topic === undefined))) {
+      if (moving && (formatEntry(same.text, { id: same.meta.id, ...same.meta }) !== rawLine || (scope.kind === 'team' && same.file.topic === undefined))) {
         throw new Error('The destination already has this entry with different details.')
       }
       return { changed: false, file: same.file, message: `Already in ${label} (${fileName(same.file)}): "${same.text}". Nothing changed.` }
     }
-    if (moving && entries.some(entry => entryId(entry) === meta.id)) throw new Error('The destination already uses this entry id for another entry.')
+    // A write that is not the user's own — a Bot saving for itself or the memory
+    // review writing on its own — does not silently re-add what memory dropped
+    // within the guard window. The exact-copy case above already returned, so a
+    // hit here is always a re-add under the window.
+    if (actor?.id !== 'user') {
+      const dropped = await readdGuardedAsync(scope, text)
+      if (dropped !== undefined) throw readdRefusal(dropped)
+    }
+    const id = moving && meta.id !== undefined && entries.some(entry => entryId(entry) === meta.id)
+      ? newEntryId(entries)
+      : (meta.id ?? newEntryId(entries))
+    const { id: _metaId, ...restMeta } = meta
+    const line = formatEntry(text, { id, ...restMeta })
     const main = files[0]
     const name = roomInTopic(files, scope, topic, line.length)
     let target = name === undefined ? main : files.find(file => file.topic === name)
     const fresh = target === undefined
     if (fresh) target = { topic: name, file: `${name}.md`, path: join(dirOf(scope), `${name}.md`), content: '', ...parseMemory(`# ${name}\n`) }
-    const base = target.lines.length > 0 ? target.lines : parseMemory(target === main ? EMPTY_MAIN : `# ${name}\n`).lines
-    const written = insertEntry(base, line)
-    const mainLines = main.lines.length > 0 ? main.lines : parseMemory(EMPTY_MAIN).lines
-    // What the overflow writes sees this entry, in case the two are the same topic.
-    const seen = target === main ? files : [...files.filter(file => file !== target), { ...target, ...parseMemory(joinLines(written)), content: joinLines(written) }]
-    const room = makeRoom(seen, scope, target === main ? written : name !== undefined && !main.links.includes(name) ? addLink(mainLines, name) : mainLines, target === main ? line : undefined)
-    const steps = target === main
-      ? [writeStep(main.path, joinLines(room.lines))]
-      : [writeStep(target.path, joinLines(written)), ...(room.lines === mainLines ? [] : [writeStep(main.path, joinLines(room.lines))])]
-    await publish({ op: 'add', scope: scopeKey(scope), steps: [...steps, ...room.steps], row: { op: 'add', scope: scopeKey(scope), file: target.file, ...actorOf(actor), after: line, ...movedRow(room) } })
+    const { written, room, steps } = insertWithRoom(files, scope, target, line)
+    await publish({ op: 'add', scope: scopeKey(scope), steps, row: { op: 'add', scope: scopeKey(scope), file: target.file, ...actorOf(actor), after: line, ...movedRow(room) }, signal })
     noteNews(scope, actor, 'add', line)
     const where = target === main ? MAIN : fresh ? `the new topic [[${name}]], linked from MEMORY.md` : `topic [[${name}]]`
     const after = target === main ? room.lines : written
@@ -639,26 +1355,60 @@ export function install(rt) {
   }
 
   // `topic` narrows where to look; undefined looks in every file of the scope.
+  // `wanted` may be a user-facing query string (fuzzy `matchEntries`) or an exact-identity
+  // target `{ id, text, hasMetaId }` from internal callers like `applyReview`.
   function findOne(files, topic, wanted, label) {
     const pool = topic === undefined ? files : files.filter(file => file.topic === topic)
     const missing = message => Object.assign(new Error(message), { code: NO_MATCH })
     if (topic !== undefined && pool.length === 0) throw missing(`${capital(label)} has no topic [[${topic}]].`)
-    const found = matchEntries(allEntries(pool), wanted)
-    const shown = String(wanted ?? '').slice(0, 80)
+    const entries = allEntries(pool)
+    let found
+    let shown
+    if (wanted !== null && typeof wanted === 'object') {
+      const targetId = typeof wanted.id === 'string' ? wanted.id.toLowerCase() : undefined
+      const targetText = typeof wanted.text === 'string' ? squash(wanted.text) : undefined
+      found = entries.filter(entry =>
+        (targetId === undefined || entryId(entry) === targetId)
+        && (targetText === undefined || squash(entry.text) === targetText))
+      if (found.length === 0 && targetId !== undefined && wanted.hasMetaId === true) {
+        found = entries.filter(entry => entry.meta?.id === targetId)
+      }
+      shown = String(wanted.text ?? wanted.id ?? '').slice(0, 80)
+    } else {
+      found = matchEntries(entries, wanted)
+      shown = String(wanted ?? '').slice(0, 80)
+    }
     if (found.length === 0) throw missing(`No entry in ${label}${topic ? ` (topic [[${topic}]])` : ''} matches "${shown}". bot_recall shows what is saved.`)
     if (found.length > 1) throw missing(`"${shown}" matches ${found.length} entries in ${label}; quote more of the one you mean:\n${found.slice(0, 8).map(entry => `- ${entry.text} (${fileName(entry.file)})`).join('\n')}`)
     return found[0]
   }
 
   // The entry keeps its place; `topic` only narrows where to look.
-  function replaceEntry({ scope, topic, match, text, meta, actor, label, topicOnly = false }) {
+  function replaceEntry({ scope, topic, match, text, meta, actor, label, topicOnly = false, signal, select }) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
-      const files = loadScope(scope)
-      const old = findOne(files, topic, match, label)
+      await checkGroupMemoryWrite(scope, [text])
+      const files = await loadScopeAsync(scope)
+      const old = select === undefined ? findOne(files, topic, match, label) : await select(files)
       if (topicOnly && old.file.topic === undefined) throw Object.assign(new Error('Changing a team entry that every conversation reads requires always: true.'), { code: DENIED })
-      const line = formatEntry(text, { id: entryId(old), ...meta, ...(old.meta.pinned === undefined ? {} : { pinned: old.meta.pinned }) })
+      const duplicate = allEntries(files).find(entry => squash(entry.text) === squash(text) && !(entry.file === old.file && entry.line === old.line))
+      if (duplicate !== undefined) {
+        throw Object.assign(new Error(`Already in ${label} (${fileName(duplicate.file)}): "${duplicate.text}". Remove the old entry instead of duplicating it.`), { code: REFUSED })
+      }
+      // The new text faces the same re-add guard an add does: replacing one entry
+      // with what memory dropped is the same laundering in another shape. An edit
+      // that merely goes back and forth between two live versions never matches,
+      // because the guard only reads removals, never a replace's before-line.
+      if (actor?.id !== 'user') {
+        const dropped = await readdGuardedAsync(scope, text, { liveInputs: [{ id: entryId(old), text: old.text }] })
+        if (dropped !== undefined) throw readdRefusal(dropped)
+      }
+      const hasUntil = Object.hasOwn(meta, 'until')
+      const keptUntil = !hasUntil && old.meta.until !== undefined ? { until: old.meta.until } : {}
+      const nextMeta = { id: entryId(old), ...keptUntil, ...meta, ...(old.meta.pinned === undefined ? {} : { pinned: old.meta.pinned }) }
+      if (hasUntil && (meta.until === undefined || meta.until === null || meta.until === '')) delete nextMeta.until
+      const line = formatEntry(text, nextMeta)
       const lines = [...old.file.lines]
       const before = lines[old.line]
       lines[old.line] = line
@@ -668,27 +1418,31 @@ export function install(rt) {
         scope: scopeKey(scope),
         steps: [writeStep(old.file.path, joinLines(room.lines)), ...room.steps],
         row: { op: 'replace', scope: scopeKey(scope), file: old.file.file, ...actorOf(actor), before, after: line, ...movedRow(room) },
+        signal,
       })
       noteNews(scope, actor, 'replace', line)
       return { changed: true, file: old.file, message: `Updated in ${label} (${fileName(old.file)}): "${old.text}" is now "${text}".${movedNote(room)}` }
     })
   }
 
-  function removeEntry({ scope, topic, match, actor, label }) {
+  function removeEntry({ scope, topic, match, actor, label, topicOnly = false, signal, select }) {
     return queued(async () => {
       await recoverPending()
       writable(scope, actor)
-      const files = loadScope(scope)
-      const old = findOne(files, topic, match, label)
-      return removeEntryNow({ scope, files, old, actor, label })
+      const files = await loadScopeAsync(scope)
+      const old = select === undefined ? findOne(files, topic, match, label) : await select(files)
+      if (topicOnly && old.file.topic === undefined) {
+        throw Object.assign(new Error('Removing a team entry that every conversation reads requires always: true. Pass always: true only if you intend to delete an always-loaded entry from team MEMORY.md.'), { code: DENIED })
+      }
+      return removeEntryNow({ scope, files, old, actor, label, signal })
     })
   }
 
-  async function removeEntryNow({ scope, files, old, actor, label }) {
+  async function removeEntryNow({ scope, files, old, actor, label, signal }) {
     const before = old.file.lines[old.line]
     const lines = old.file.lines.filter((_line, index) => index !== old.line)
-    // A topic left with nothing but its title goes, and so does its link.
-    const empty = old.file.topic !== undefined && lines.every(line => line.trim() === '' || HEADING.test(line))
+    // A topic left with nothing but its title (or `> about` note) goes, and so does its link.
+    const empty = old.file.topic !== undefined && isEmptyTopic(lines)
     const steps = []
     if (empty) {
       steps.push(removeStep(old.file.path))
@@ -702,6 +1456,7 @@ export function install(rt) {
       scope: scopeKey(scope),
       steps,
       row: { op: 'remove', scope: scopeKey(scope), file: old.file.file, ...actorOf(actor), before, ...(empty ? { removedTopic: true } : {}) },
+      signal,
     })
     noteNews(scope, actor, 'remove', before)
     return { changed: true, file: old.file, message: `Removed from ${label} (${fileName(old.file)}): "${old.text}", all of it, so save again with bot_remember any part that is still true. The change log keeps a copy.${empty ? ` The topic [[${old.file.topic}]] was empty, so it is gone too.` : ''}` }
@@ -710,26 +1465,40 @@ export function install(rt) {
   // A deleted Bot's memory moves to the archive, whole.
   function archiveBotMemory(botId) {
     const bot = rt.botOf(botId)
-    for (const sessionId of [botId, rt.chatOf(botId), ...(bot?.segments ?? []).map(segment => segment.sessionId), ...openSessions(bot), ...rt.groupSessionsOf(botId)]) renewMemory(sessionId)
+    const sessions = [botId, rt.chatOf(botId), ...(bot?.segments ?? []).map(segment => segment.sessionId), ...(bot?.tasks ?? []).map(task => task.sessionId), ...openSessions(bot), ...rt.groupSessionsOf(botId)].filter(Boolean)
+    for (const sessionId of sessions) renewMemory(sessionId)
+    forgetBotReview?.(sessions)
+    forgetTidyScope?.(scopeKey(ownScope(botId)))
+    const dir = dirOf(ownScope(botId))
     summaries.delete(botId)
+    summaryFailures.delete(botId)
     news.delete(botId)
+    windows.delete(botId)
+    contextRuntime.clearWindowCache()
+    mainCache.delete(dir)
+    recallCache.delete(dir)
+    tailsRead.delete(join(dir, 'journal.jsonl'))
     return queued(async () => {
       if (rt.readOnly() !== undefined) return
       // A change that was interrupted is finished first, so the archive holds it.
       await recoverPending()
       await unlink(join(root, 'summaries', `${safeId(botId)}.json`)).catch(() => {})
-      const dir = dirOf(ownScope(botId))
-      if (!existsSync(dir)) {
+      if (!await existsAsync(dir)) {
+        mainCache.delete(dir)
         recallCache.delete(dir)
+        await pruneSnapshotsAsync()
         return
       }
       const name = `${safeId(botId)}-${new Date().toISOString().replace(/[:.]/g, '-')}`
       await mkdir(join(root, 'archive'), { recursive: true })
       await rename(dir, join(root, 'archive', name))
+      mainCache.delete(dir)
       recallCache.delete(dir)
+      tailsRead.delete(join(dir, 'journal.jsonl'))
+      await pruneSnapshotsAsync()
       // The memory is in the archive from here: a log row that cannot be written must not
       // hide where it went, which the privacy guard needs to keep a private archive closed.
-      await journalRow({ id: randomUUID(), time: new Date().toISOString(), op: 'archive', scope: scopeKey(ownScope(botId)), actor: 'user', actorName: 'user', botName: bot?.name, to: `archive/${name}` })
+      await journalRow({ id: randomUUID(), time: nextRowTime(), op: 'archive', scope: scopeKey(ownScope(botId)), actor: 'user', actorName: 'user', botName: bot?.name, to: `archive/${name}` })
         .catch(error => rt.warn('ds-bot: archive of the memory of %s not logged: %s', bot?.name ?? botId, error))
       return join(root, 'archive', name)
     }).catch(error => rt.warn('ds-bot: memory of %s not archived: %s', bot?.name ?? botId, error))
@@ -738,60 +1507,113 @@ export function install(rt) {
   // A deleted group chat's memory moves to the archive, whole. Called before the
   // group's Sessions leave the state, whose snapshots go with them.
   function archiveGroupMemory(room) {
-    for (const sessionId of [rt.sessionOfRoom(room), ...(room.parts ?? []).map(segment => segment.sessionId), ...Object.values(room.sessions ?? {}), ...Object.values(room.segments ?? {}).flat().map(segment => segment.sessionId)].filter(Boolean)) renewMemory(sessionId)
+    const sessions = [rt.sessionOfRoom(room), ...(room.parts ?? []).map(segment => segment.sessionId), ...Object.values(room.sessions ?? {}), ...Object.values(room.segments ?? {}).flat().map(segment => segment.sessionId)].filter(Boolean)
+    for (const sessionId of sessions) renewMemory(sessionId)
+    forgetGroupReview?.(room.id, sessions)
+    forgetTidyScope?.(scopeKey(groupScope(room.id)))
+    const dir = dirOf(groupScope(room.id))
     summaries.delete(room.id)
     summaryFailures.delete(room.id)
     news.delete(room.id)
+    mainCache.delete(dir)
+    recallCache.delete(dir)
+    tailsRead.delete(join(dir, 'journal.jsonl'))
     return queued(async () => {
       if (rt.readOnly() !== undefined) return
       // A change that was interrupted is finished first, so the archive holds it.
       await recoverPending()
       await unlink(summaryPath(room.id)).catch(() => {})
-      const dir = dirOf(groupScope(room.id))
-      if (!existsSync(dir)) {
+      if (!await existsAsync(dir)) {
+        mainCache.delete(dir)
         recallCache.delete(dir)
+        await pruneSnapshotsAsync()
         return
       }
       const name = `group-${safeId(room.id)}-${new Date().toISOString().replace(/[:.]/g, '-')}`
       await mkdir(join(root, 'archive'), { recursive: true })
       await rename(dir, join(root, 'archive', name))
+      mainCache.delete(dir)
       recallCache.delete(dir)
-      await journalRow({ id: randomUUID(), time: new Date().toISOString(), op: 'archive', scope: scopeKey(groupScope(room.id)), actor: 'user', actorName: 'user', groupName: room.name, to: `archive/${name}` })
+      tailsRead.delete(join(dir, 'journal.jsonl'))
+      await pruneSnapshotsAsync()
+      await journalRow({ id: randomUUID(), time: nextRowTime(), op: 'archive', scope: scopeKey(groupScope(room.id)), actor: 'user', actorName: 'user', groupName: room.name, to: `archive/${name}` })
     }).catch(error => rt.warn('ds-bot: memory of group %s not archived: %s', room.name, error))
   }
 
   // ---------------------------------------------------------------------------
   // The prompt section, frozen per Session.
 
-  // What a Bot's model leaves room for, from the last time it was asked.
+  // What a Bot's model leaves room for, resolved through the shared ContextRuntime
+  // window resolver so parts.js, memory.js, and channel.js always agree.
+  const contextRuntime = rt.contextRuntime ?? ensureContextRuntime(rt)
   const windows = new Map()
-  const windowAsked = new Map()
-  async function noteWindow(bot) {
-    if (Date.now() - (windowAsked.get(bot.id) ?? 0) < WINDOW_ASK_MS) return
-    windowAsked.set(bot.id, Date.now())
-    const info = await modelFor(bot).then(route => ctx.llm.resolveModelInfo(route.provider, route.model)).catch(() => undefined)
-    const size = info?.context?.contextWindow
-    if (typeof size === 'number' && size > 0) windows.set(bot.id, size - (info.defaultMaxTokens ?? 0))
+  async function noteWindow(bot, sessionId) {
+    const route = await modelFor(bot).catch(() => undefined)
+    if (route === undefined) {
+      windows.delete(bot.id)
+      return
+    }
+    const sid = sessionId ?? rt.chatOf?.(bot.id) ?? bot.id
+    const resolved = await contextRuntime.resolveWindow(sid, { route, cacheMs: WINDOW_ASK_MS }).catch(() => undefined)
+    if (resolved === undefined || resolved.source === 'default' || !(resolved.window > 0)) {
+      windows.delete(bot.id)
+      return
+    }
+    windows.set(bot.id, linesFor({ window: resolved.window, reserve: resolved.reserve }).usable)
   }
+  const windowUsable = bot => windows.get(bot.id)
   const windowTokens = (bot) => {
     const usable = windows.get(bot.id)
     return usable === undefined ? undefined : Math.floor(usable * WINDOW_SHARE)
   }
+  const OMITTED_ENTRIES_MARK = 'more entries are saved here; bot_recall finds them.'
   function shownEntries(file, topics, budget) {
     const day = today()
     const entries = file.entries.filter(entry => !isExpired(entry, day))
-    const omitted = count => `(${count} more entries are saved here; bot_recall finds them.)`
-    let { shown, left } = fitWindow(entries, budget, estimateTokens)
-    if (left > 0) ({ shown, left } = fitWindow(entries, budget - estimateTokens(omitted(entries.length)), estimateTokens))
+    const omitted = count => `(${count} ${OMITTED_ENTRIES_MARK})`
+    const omittedTopics = count => `(${count} more ${count === 1 ? 'topic is' : 'topics are'} saved here; call bot_recall with no arguments to list them.)`
+    if (budget === undefined) {
+      const lines = entries.length > 0 ? entries.map(promptEntry) : ['(nothing saved yet)']
+      return [...lines, ...topics]
+    }
+    // Reserve a compact slice of the resident budget for topic links (at least enough for
+    // one bare topic link plus the omitted-topics notice when topics exist) so a full
+    // MEMORY.md never drops all topic pointers and their notice silently.
+    const topicsTotal = topics.reduce((sum, line) => sum + estimateTokens(line) + 1, 0)
+    const firstBare = topics.length === 0 ? '' : topics[0].replace(/: .+$/, '')
+    const minTopicNeed = topics.length === 0
+      ? 0
+      : Math.min(topicsTotal, estimateTokens(firstBare) + 1 + (topics.length > 1 ? estimateTokens(omittedTopics(topics.length - 1)) + 1 : 0))
+    const topicReserve = topics.length === 0
+      ? 0
+      : Math.min(topicsTotal, Math.min(Math.floor(budget * 0.5), Math.max(Math.floor(budget * 0.25), minTopicNeed)))
+    const entryBudget = Math.max(0, budget - topicReserve)
+    let { shown, left } = fitWindow(entries, entryBudget, estimateTokens)
+    if (left > 0) ({ shown, left } = fitWindow(entries, Math.max(0, entryBudget - estimateTokens(omitted(entries.length)) - 1), estimateTokens))
     const lines = shown.map(promptEntry)
     if (left > 0) lines.push(omitted(left))
     if (entries.length === 0) lines.push('(nothing saved yet)')
-    let used = lines.reduce((sum, line) => sum + estimateTokens(line), 0)
-    for (const line of topics) {
-      const cost = estimateTokens(line)
-      if (budget !== undefined && used + cost > budget) break
-      lines.push(line)
-      used += cost
+    // Unused entry budget flows back to topics; verify exact joined token cost stays within
+    // budget, falling back to bare `Topic [[name]]` when an `about` note is too long.
+    let shownTopics = 0
+    for (let i = 0; i < topics.length; i += 1) {
+      const full = topics[i]
+      const bare = full.replace(/: .+$/, '')
+      const rest = topics.length - (i + 1)
+      const tail = rest > 0 ? [omittedTopics(rest)] : []
+      const picked = estimateTokens([...lines, full, ...tail].join('\n')) <= budget
+        ? full
+        : bare !== full && estimateTokens([...lines, bare, ...tail].join('\n')) <= budget
+          ? bare
+          : undefined
+      if (picked === undefined) break
+      lines.push(picked)
+      shownTopics += 1
+    }
+    const leftTopics = topics.length - shownTopics
+    if (leftTopics > 0) {
+      const note = omittedTopics(leftTopics)
+      if (estimateTokens([...lines, note].join('\n')) <= budget) lines.push(note)
     }
     return lines
   }
@@ -799,6 +1621,15 @@ export function install(rt) {
     const dir = dirOf(scope)
     return topicNames(scope).map((name) => {
       const about = scope.kind === 'team' ? '' : topicAbout(parseMemory(readFileSync(join(dir, `${name}.md`), 'utf8')))
+      return `Topic [[${name}]]${about === '' ? '' : `: ${about}`}`
+    })
+  }
+  const topicLineAsync = async (scope) => {
+    const dir = dirOf(scope)
+    const names = await topicNamesAsync(scope)
+    if (scope.kind === 'team') return names.map(name => `Topic [[${name}]]`)
+    return mapLimited(names, MEMORY_IO_CONCURRENCY, async (name) => {
+      const about = topicAbout(parseMemory(await readFile(join(dir, `${name}.md`), 'utf8')))
       return `Topic [[${name}]]${about === '' ? '' : `: ${about}`}`
     })
   }
@@ -813,6 +1644,15 @@ export function install(rt) {
       return { text: '', failed: `(this memory could not be read: ${error?.code ?? error?.name ?? 'error'})` }
     }
   }
+  const sectionReadAsync = async (path) => {
+    try {
+      return { text: await readFile(path, 'utf8') }
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { text: '' }
+      rt.warn('ds-bot: unreadable memory file %s: %s', path, error)
+      return { text: '', failed: `(this memory could not be read: ${error?.code ?? error?.name ?? 'error'})` }
+    }
+  }
   const sectionEntries = (read, topics, bot) => (read.failed === undefined ? shownEntries(parseMemory(read.text), topics, windowTokens(bot)) : [read.failed])
   const sectionTopics = (scope) => {
     try {
@@ -821,18 +1661,21 @@ export function install(rt) {
       return { lines: [], failed: true }
     }
   }
-  function memorySection(bot) {
+  const sectionTopicsAsync = async (scope) => {
+    try {
+      return { lines: await topicLineAsync(scope) }
+    } catch {
+      return { lines: [], failed: true }
+    }
+  }
+  function ownMemoryBody(bot) {
     const own = ownScope(bot.id)
     const main = sectionRead(join(dirOf(own), MAIN))
     const team = sectionRead(join(dirOf(TEAM), MAIN))
     const ownTopics = sectionTopics(own)
     const teamTopics = sectionTopics(TEAM)
     const lines = [
-      '# Your memory',
-      memoryRules(reviewOn),
-      teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id)),
-      '',
-      '## Your memory (MEMORY.md)',
+      OWN_HEADING,
       ...sectionEntries(main, ownTopics.lines, bot),
       '',
       '## Team memory, shared by every Bot (team/MEMORY.md)',
@@ -840,12 +1683,47 @@ export function install(rt) {
     ]
     return { text: lines.join('\n'), failed: main.failed !== undefined || team.failed !== undefined || ownTopics.failed === true || teamTopics.failed === true }
   }
+  async function ownMemoryBodyAsync(bot) {
+    const own = ownScope(bot.id)
+    const [main, team, ownTopics, teamTopics] = await Promise.all([
+      sectionReadAsync(join(dirOf(own), MAIN)),
+      sectionReadAsync(join(dirOf(TEAM), MAIN)),
+      sectionTopicsAsync(own),
+      sectionTopicsAsync(TEAM),
+    ])
+    const lines = [
+      OWN_HEADING,
+      ...sectionEntries(main, ownTopics.lines, bot),
+      '',
+      '## Team memory, shared by every Bot (team/MEMORY.md)',
+      ...sectionEntries(team, teamTopics.lines, bot),
+    ]
+    return { text: lines.join('\n'), failed: main.failed !== undefined || team.failed !== undefined || ownTopics.failed === true || teamTopics.failed === true }
+  }
+  function memoryRulesSection(bot) {
+    return [
+      '# Your memory',
+      memoryRules(reviewOn()),
+      teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id)),
+    ].join('\n')
+  }
   function groupSection(roomId, bot) {
     const group = groupScope(roomId)
     const groupRead = sectionRead(join(dirOf(group), MAIN))
     const groupTopics = sectionTopics(group)
     return {
-      text: [GROUP_HEADING, groupNote(reviewOn), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
+      text: [GROUP_HEADING, groupNote(reviewOn()), '', ...sectionEntries(groupRead, groupTopics.lines, bot)].join('\n'),
+      failed: groupRead.failed !== undefined || groupTopics.failed === true,
+    }
+  }
+  async function groupSectionAsync(roomId, bot) {
+    const group = groupScope(roomId)
+    const [groupRead, groupTopics] = await Promise.all([
+      sectionReadAsync(join(dirOf(group), MAIN)),
+      sectionTopicsAsync(group),
+    ])
+    return {
+      entries: sectionEntries(groupRead, groupTopics.lines, bot),
       failed: groupRead.failed !== undefined || groupTopics.failed === true,
     }
   }
@@ -861,100 +1739,389 @@ export function install(rt) {
       return { failed: true }
     }
   }
+  async function pendingChangeAsync() {
+    try {
+      return { pending: await readPendingAsync(root) !== undefined }
+    } catch (error) {
+      rt.warn('ds-bot: %s', error?.message ?? error)
+      return { failed: true }
+    }
+  }
 
   /** @type {Map<string, string>} */
   const frozen = new Map()
+  /** @type {Map<string, string>} */
+  const ownSnapshots = new Map()
   const snapshotPath = sessionId => join(root, 'snapshots', `${safeId(sessionId)}.md`)
   // Where a Session's memory stands: the time of its snapshot, then of the last update.
+  // `.seen` stores a plain ISO timestamp (written atomically), while `seenAtIds` tracks
+  // exact committed row IDs at that millisecond so same-ms writes are never dropped.
   const seenPath = sessionId => join(root, 'snapshots', `${safeId(sessionId)}.seen`)
   const seenTimes = new Map()
-  const seenOf = (sessionId) => {
-    if (seenTimes.has(sessionId)) return seenTimes.get(sessionId)
+  /** @type {Map<string, Set<string>>} */
+  const seenAtIds = new Map()
+  /** @type {Map<string, {time: string, ids: Set<string>}>} */
+  const groupSeen = new Map()
+  /** @type {Map<string, number>} */
+  const activeSnapshotWrites = new Map()
+  const queueSnapshotOp = (stem, run) => {
+    const prev = snapshotOps.get(stem) ?? Promise.resolve()
+    const next = prev.then(run, run)
+    const settled = next.catch(() => {})
+    snapshotOps.set(stem, settled)
+    settled.finally(() => {
+      if (snapshotOps.get(stem) === settled) snapshotOps.delete(stem)
+    })
+    return next
+  }
+  const withSnapshotWrite = async (sessionId, run) => {
+    const stem = safeId(sessionId)
+    activeSnapshotWrites.set(stem, (activeSnapshotWrites.get(stem) ?? 0) + 1)
     try {
-      const time = readFileSync(seenPath(sessionId), 'utf8').trim()
+      return await queueSnapshotOp(stem, run)
+    } finally {
+      const left = (activeSnapshotWrites.get(stem) ?? 1) - 1
+      if (left <= 0) activeSnapshotWrites.delete(stem)
+      else activeSnapshotWrites.set(stem, left)
+    }
+  }
+  function writeFileAtomicSync(path, text) {
+    mkdirSync(dirname(path), { recursive: true })
+    const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
+    try {
+      writeFileSync(temp, text, 'utf8')
+      replaceFileSync(temp, path)
+    } catch (error) {
+      try { unlinkSync(temp) } catch { /* ignore */ }
+      throw error
+    }
+  }
+  const seenOfAsync = async (sessionId) => {
+    if (seenTimes.has(sessionId)) return seenTimes.get(sessionId)
+    const inflight = snapshotOps.get(safeId(sessionId))
+    if (inflight !== undefined) {
+      await inflight
+      if (seenTimes.has(sessionId)) return seenTimes.get(sessionId)
+    }
+    try {
+      const time = (await readFile(seenPath(sessionId), 'utf8')).trim()
       if (time !== '') seenTimes.set(sessionId, time)
       return time || undefined
     } catch {
       return undefined
     }
   }
-  const markSeen = (sessionId, time) => {
+  const markSeen = (sessionId, time, ids) => {
+    const prev = seenTimes.get(sessionId)
     seenTimes.set(sessionId, time)
+    if (ids !== undefined) seenAtIds.set(sessionId, new Set(ids))
+    else if (prev !== time) seenAtIds.delete(sessionId)
     if (rt.readOnly() !== undefined) return
     try {
-      mkdirSync(dirname(seenPath(sessionId)), { recursive: true })
-      writeFileSync(seenPath(sessionId), time, 'utf8')
+      writeFileAtomicSync(seenPath(sessionId), time)
     } catch (error) {
       rt.warn('ds-bot: memory place for %s not saved: %s', sessionId, error)
     }
+    const stem = safeId(sessionId)
+    if (snapshotOps.has(stem)) {
+      void withSnapshotWrite(sessionId, async () => {
+        if (rt.readOnly() === undefined && seenTimes.get(sessionId) === time) {
+          await writeText(seenPath(sessionId), time).catch(() => {})
+        }
+      })
+    }
+  }
+  const markSeenAsync = async (sessionId, time, ids) => {
+    const prev = seenTimes.get(sessionId)
+    seenTimes.set(sessionId, time)
+    if (ids !== undefined) seenAtIds.set(sessionId, new Set(ids))
+    else if (prev !== time) seenAtIds.delete(sessionId)
+    if (rt.readOnly() !== undefined) return
+    try {
+      await withSnapshotWrite(sessionId, async () => {
+        if (rt.readOnly() !== undefined || seenTimes.get(sessionId) !== time) return
+        await writeText(seenPath(sessionId), time)
+      })
+    } catch (error) {
+      rt.warn('ds-bot: memory place for %s not saved: %s', sessionId, error)
+    }
+  }
+  // Captures the highest committed journal watermark BEFORE reading memory files so
+  // any concurrent publish() that commits after this point is delivered on the next
+  // memoryUpdate instead of being silently skipped by wall-clock skew.
+  function cursorBeforeRead(keys, paths) {
+    for (const path of paths) {
+      try { readTail(path) } catch { /* non-throwing for snapshot render */ }
+    }
+    let latestTime
+    for (const row of recentRows) {
+      if (!keys.has(row.scope)) continue
+      if (latestTime === undefined || row.time > latestTime) latestTime = row.time
+    }
+    if (latestTime === undefined) return { time: new Date(Date.now() - 1).toISOString(), ids: new Set() }
+    const ids = new Set(recentRows.filter(row => keys.has(row.scope) && row.time === latestTime).map(row => row.id))
+    return { time: latestTime, ids }
+  }
+  async function cursorBeforeReadAsync(keys, paths) {
+    await Promise.all(paths.map(path => readTailAsync(path).catch(() => {})))
+    let latestTime
+    for (const row of recentRows) {
+      if (!keys.has(row.scope)) continue
+      if (latestTime === undefined || row.time > latestTime) latestTime = row.time
+    }
+    if (latestTime === undefined) return { time: new Date(Date.now() - 1).toISOString(), ids: new Set() }
+    const ids = new Set(recentRows.filter(row => keys.has(row.scope) && row.time === latestTime).map(row => row.id))
+    return { time: latestTime, ids }
   }
 
   function sectionFor(sessionId) {
     if (sessionId === undefined) return ''
     const bot = rt.botOf(rt.selfOf(sessionId))
     if (bot === undefined) return ''
-    // A section frozen under another role (made a Main Bot or a group admin since, or no
-    // longer one) is frozen again, so the rule it states matches what the tools allow.
-    // A group Session's section is the Bot's own; its group's memory comes as a message
-    // (see the agent/pre-step below), so both share the provider's cached prefix, tools
-    // included: the provider puts the tools after the whole system prompt.
-    const marks = [memoryRules(reviewOn), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
+    // The system prompt carries only the static memory rules so every Session of
+    // this Bot (own chat, group chats, background tasks, new parts) shares one
+    // byte-identical system prompt + tool prefix cache even as MEMORY.md evolves.
+    // Dynamic resident memory entries arrive in a part-opening snapshot message
+    // (ownSnapshot in agent/pre-step), matching groupSnapshot and refreshing when
+    // the context epoch advances after compaction. Legacy sessions that already
+    // froze entries in snapshots/<sessionId>.md keep them there until renewed.
+    const marks = [memoryRules(reviewOn()), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
     const holds = text => marks.every(mark => text.includes(mark))
     const kept = frozen.get(sessionId)
-    if (kept !== undefined && holds(kept)) return kept
-    const pending = pendingChange()
+    if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
     const path = snapshotPath(sessionId)
-    const snap = existsSync(path) ? sectionRead(path) : { text: '' }
-    if (pending.pending === true || pending.failed === true) {
-      if (pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
-      // Only a previously committed snapshot is safe while files may be half-written.
-      if (snap.text !== '' && holds(snap.text)) return snap.text
-      return ['# Your memory', ...marks, '', 'Memory is unavailable until its pending change has been recovered. Use bot_recall after recovery.'].join('\n')
-    }
-    let text = snap.text
-    // A render that could not read everything is used but not kept: it is written
-    // down neither as the snapshot nor as the frozen copy, so the next render tries
-    // the files again.
-    let failed = snap.failed !== undefined
-    if (text === '' || !holds(text)) {
-      const section = memorySection(bot)
-      text = section.text
-      failed = failed || section.failed
-      if (!failed && rt.readOnly() === undefined) {
-        try {
-          mkdirSync(dirname(path), { recursive: true })
-          writeFileSync(`${path}.tmp`, text, 'utf8')
-          renameSync(`${path}.tmp`, path)
-          markSeen(sessionId, new Date().toISOString())
-        } catch (error) {
-          rt.warn('ds-bot: memory snapshot for %s not saved: %s', bot.name, error)
+    if (existsSync(path)) {
+      const snap = sectionRead(path)
+      if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
+        if (snap.failed === undefined) {
+          frozen.set(sessionId, snap.text)
+          const stem = safeId(sessionId)
+          if (snapshotOps.has(stem) && rt.readOnly() === undefined) {
+            void withSnapshotWrite(sessionId, async () => {
+              if (rt.readOnly() === undefined && frozen.get(sessionId) === snap.text) {
+                await writeText(path, snap.text).catch(() => {})
+              }
+            })
+          }
         }
+        return snap.text
       }
     }
-    if (!failed) frozen.set(sessionId, text)
-    return text
+    return memoryRulesSection(bot)
+  }
+  const renewGen = new Map()
+  async function sectionForAsync(sessionId) {
+    if (sessionId === undefined) return ''
+    const bot = rt.botOf(rt.selfOf(sessionId))
+    if (bot === undefined) return ''
+    const marks = [memoryRules(reviewOn()), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
+    const holds = text => marks.every(mark => text.includes(mark))
+    const kept = frozen.get(sessionId)
+    if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
+    const path = snapshotPath(sessionId)
+    const genBefore = renewGen.get(sessionId) ?? 0
+    // Coordinate with `snapshotOps` / `activeSnapshotWrites` so a re-activated session
+    // reusing an old `.md` waits for any in-flight `pruneSnapshotsAsync` op on its sid
+    // (or prevents a queued prune from unlinking it mid-read) and falls back cleanly if
+    // the file was already unlinked.
+    return await withSnapshotWrite(sessionId, async () => {
+      if ((renewGen.get(sessionId) ?? 0) !== genBefore) return memoryRulesSection(bot)
+      const cached = frozen.get(sessionId)
+      if (cached !== undefined && (cached.includes(OWN_HEADING) || cached.includes(GROUP_HEADING)) && holds(cached)) return cached
+      if (await existsAsync(path)) {
+        const snap = await sectionReadAsync(path)
+        if ((renewGen.get(sessionId) ?? 0) !== genBefore) return memoryRulesSection(bot)
+        if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
+          if (snap.failed === undefined) frozen.set(sessionId, snap.text)
+          return snap.text
+        }
+      }
+      return memoryRulesSection(bot)
+    })
   }
   // The Session's next render freezes the memory as it is then.
   function renewMemory(sessionId) {
     if (sessionId === undefined) return
+    renewGen.set(sessionId, (renewGen.get(sessionId) ?? 0) + 1)
     frozen.delete(sessionId)
+    ownSnapshots.delete(sessionId)
     seenTimes.delete(sessionId)
+    seenAtIds.delete(sessionId)
+    groupSeen.delete(sessionId)
     try { unlinkSync(snapshotPath(sessionId)) } catch { /* none saved */ }
     try { unlinkSync(seenPath(sessionId)) } catch { /* none saved */ }
+    const stem = safeId(sessionId)
+    if (snapshotOps.has(stem)) {
+      void queueSnapshotOp(stem, async () => {
+        if (!frozen.has(sessionId)) await unlink(snapshotPath(sessionId)).catch(() => {})
+        if (!seenTimes.has(sessionId)) await unlink(seenPath(sessionId)).catch(() => {})
+      })
+    }
+  }
+  // Removes orphaned snapshot and `.seen` files left behind by settled background
+  // tasks, archived segments, removed group members, or deleted Bots/groups.
+  function collectLiveSnapshotIds() {
+    const live = new Set()
+    const liveRaw = new Set()
+    const keep = (sid) => {
+      if (typeof sid === 'string' && sid !== '') {
+        live.add(safeId(sid))
+        liveRaw.add(sid)
+      }
+    }
+    for (const sid of rt.chatOwners?.keys?.() ?? []) keep(sid)
+    for (const sid of rt.groupOwners?.keys?.() ?? []) keep(sid)
+    for (const sid of rt.roomOwners?.keys?.() ?? []) keep(sid)
+    for (const sid of rt.taskOwners?.keys?.() ?? []) keep(sid)
+    for (const sid of rt.live?.keys?.() ?? []) keep(sid)
+    for (const entry of state.retiredParts ?? []) keep(entry?.sessionId)
+    for (const bot of Object.values(state.bots)) {
+      keep(bot.id)
+      keep(rt.chatOf(bot.id))
+      for (const task of bot.tasks ?? []) {
+        if (isActiveTask(task)) keep(task.sessionId)
+      }
+    }
+    for (const room of Object.values(state.rooms)) {
+      keep(rt.sessionOfRoom?.(room))
+      for (const sid of Object.values(room.sessions ?? {})) keep(sid)
+    }
+    for (const [oldSid, sw] of Object.entries(state.switching ?? {})) {
+      keep(oldSid)
+      keep(sw?.next)
+    }
+    return { live, liveRaw }
+  }
+  const canPruneSnapshots = () => !snapshotPruneStopped && rt.hasLoaded?.() !== false && rt.readOnly() === undefined
+    && (rt.teamWriteAccess === undefined || rt.teamWriteAccess() !== undefined)
+  function pruneSnapshotMaps(live) {
+    for (const map of [frozen, ownSnapshots, seenTimes, seenAtIds, groupSeen]) {
+      for (const sid of map.keys()) {
+        const stem = safeId(sid)
+        if (!live.has(stem) && !activeSnapshotWrites.has(stem)) map.delete(sid)
+      }
+    }
+  }
+  function pruneSnapshotsAsync() {
+    if (!canPruneSnapshots()) return Promise.resolve(0)
+    const run = (async () => {
+      const dir = join(root, 'snapshots')
+      const entries = await readdir(dir).catch(() => [])
+      if (!canPruneSnapshots()) return 0
+      const stemOf = name => name.endsWith('.md') ? name.slice(0, -3) : name.slice(0, -5)
+      let active = collectLiveSnapshotIds()
+      const candidates = entries.filter(name => (name.endsWith('.md') || name.endsWith('.seen')) && !active.live.has(stemOf(name)))
+      let removed = 0
+      for (let offset = 0; offset < candidates.length; offset += SNAPSHOT_PRUNE_BATCH) {
+        if (offset > 0) {
+          await yieldToLoop()
+          if (!canPruneSnapshots()) return removed
+          active = collectLiveSnapshotIds()
+        }
+        const batch = candidates.slice(offset, offset + SNAPSHOT_PRUNE_BATCH)
+        await mapLimited(batch, MEMORY_IO_CONCURRENCY, async (name) => {
+          if (!canPruneSnapshots()) return
+          const stem = stemOf(name)
+          if (active.live.has(stem) || activeSnapshotWrites.has(stem)) return
+          // Serialize unlink per session stem and re-check active snapshot writes + live
+          // sessions inside the lock so a concurrent activation or snapshot write can never
+          // be unlinked by an in-flight prune.
+          await queueSnapshotOp(stem, async () => {
+            if (!canPruneSnapshots()) return
+            if (activeSnapshotWrites.has(stem) || collectLiveSnapshotIds().live.has(stem)) return
+            try {
+              await unlink(join(dir, name))
+              removed += 1
+            } catch { /* already gone */ }
+          })
+        })
+      }
+      if (!canPruneSnapshots()) return removed
+      const finalActive = collectLiveSnapshotIds()
+      contextRuntime.prune(finalActive.liveRaw)
+      rt.pruneLocalAgentSessions?.(finalActive.liveRaw)
+      pruneSnapshotMaps(finalActive.live)
+      return removed
+    })().finally(() => {
+      activePrunes.delete(run)
+    })
+    activePrunes.add(run)
+    return run
+  }
+  // Current authorized memory view for a Session whose working context is being
+  // rebuilt (such as a local CLI whose saved session could not be resumed), so
+  // bounded replay never resurrects deleted entries from an older frozen snapshot.
+  function freshMemoryView(sessionId) {
+    if (sessionId === undefined) return undefined
+    const bot = rt.botOf(rt.selfOf(sessionId))
+    if (bot === undefined) return undefined
+    const pending = pendingChange()
+    if (pending.pending === true || pending.failed === true) return undefined
+    const path = snapshotPath(sessionId)
+    const legacy = frozen.get(sessionId) ?? (existsSync(path) ? sectionRead(path).text : '')
+    const marks = [memoryRules(reviewOn()), teamRule(rt.isMain(bot.id), writesTeam(bot.id), rt.isPrivate(bot.id))]
+    const hasLegacySystemEntries = legacy.includes(OWN_HEADING) && marks.every(mark => legacy.includes(mark))
+    const roomId = roomIdOf(sessionId)
+    const member = roomId !== undefined && rt.roomOf(roomId)?.members.includes(bot.id) === true
+    const ownKeys = new Set([scopeKey(ownScope(bot.id)), scopeKey(TEAM)])
+    const cursor = cursorBeforeRead(ownKeys, botJournalPaths(bot.id))
+    const ownBody = ownMemoryBody(bot)
+    if (ownBody.failed) return undefined
+    let group
+    let groupCursor
+    if (member) {
+      groupCursor = cursorBeforeRead(new Set([scopeKey(groupScope(roomId))]), [journalPath])
+      const readGroup = groupSection(roomId, bot)
+      if (readGroup.failed) return undefined
+      group = readGroup.text
+    }
+    const ownFullLegacy = hasLegacySystemEntries ? `${memoryRulesSection(bot)}\n\n${ownBody.text}` : undefined
+    if (rt.readOnly() === undefined) {
+      try {
+        if (ownFullLegacy !== undefined) {
+          writeFileAtomicSync(path, ownFullLegacy)
+          const stem = safeId(sessionId)
+          if (snapshotOps.has(stem)) {
+            void withSnapshotWrite(sessionId, async () => {
+              if (rt.readOnly() === undefined && frozen.get(sessionId) === ownFullLegacy) {
+                await writeText(path, ownFullLegacy).catch(() => {})
+              }
+            })
+          }
+        }
+        markSeen(sessionId, cursor.time, cursor.ids)
+      } catch (error) {
+        rt.warn('ds-bot: memory snapshot for %s not saved: %s', bot.name, error)
+      }
+    }
+    if (groupCursor !== undefined) groupSeen.set(sessionId, groupCursor)
+    ownSnapshots.set(sessionId, ownBody.text)
+    if (ownFullLegacy !== undefined) frozen.set(sessionId, ownFullLegacy)
+    return {
+      previous: hasLegacySystemEntries ? projectMemorySection(sessionId, legacy) : undefined,
+      own: projectMemory(roomId, ownFullLegacy ?? ownBody.text),
+      ...(group === undefined ? {} : { group: projectMemory(roomId, group) }),
+    }
   }
 
   ctx.effect(() => ctx.systemPrompt.section({
     name: 'bot-memory',
-    order: 645,
+    order: 10320,
     interpolate: false,
-    text: context => sectionFor(context?.agent?.id),
+    text: context => projectMemorySection(context?.agent?.id, sectionFor(context?.agent?.id)),
   }), 'ds-bot: memory section')
 
-  // A group Session reads its group's memory from a snapshot message, put in before
-  // its first step and again once a checkpoint has condensed it away, so the memory
-  // stays frozen with the conversation and the prompt stays the Bot's own. A Session
-  // frozen with the group's memory in its prompt keeps it there.
+  // Resident own+team memory and group memory arrive as part-opening snapshot
+  // messages (and refresh whenever the context epoch advances after a DSH
+  // checkpoint or CLI compaction), keeping the system prompt + tool prefix
+  // byte-identical across every Session of the Bot. Legacy Sessions that already
+  // froze entries in their system prompt keep them there.
+  const isOwnMemory = message => message?.source?.kind === OWN_MEMORY_SOURCE
   const isGroupMemory = message => message?.source?.kind === GROUP_MEMORY_SOURCE
+  const isGroupReviewNote = message => message?.source?.kind === GROUP_REVIEW_SOURCE
+  const isCommittedInEpoch = (message, epoch) => message?.source?.pending !== true
+    && message?.source?.failed !== true
+    && (epoch === 0 ? true : (message.source?.epoch ?? 0) >= epoch)
   ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
     const decision = await next()
     if (decision.kind === 'reject' || signal?.aborted || !Array.isArray(decision.messages)) return decision
@@ -962,45 +2129,155 @@ export function install(rt) {
     const roomId = roomIdOf(agent.id)
     const bot = rt.botOf(rt.selfOf(agent.id))
     if (bot === undefined) return decision
-    await noteWindow(bot)
+    if (roomId !== undefined) {
+      await rt.loadSecrets?.()
+      if (rt.groupVaultUnavailable?.()) {
+        return { ...decision, messages: decision.messages.map(message => projectMemoryMessage(roomId, message)) }
+      }
+    }
+    await noteWindow(bot, agent.id)
     const member = roomId !== undefined && rt.roomOf(roomId)?.members.includes(bot.id) === true
+    let derivedHistory
+    const historyOf = () => {
+      if (derivedHistory === undefined) {
+        try { derivedHistory = agent.session?.deriveMessages?.() ?? [] } catch { derivedHistory = [] }
+      }
+      return derivedHistory
+    }
     const front = []
-    const snapshot = member ? groupSnapshot(agent, roomId, bot, decision) : undefined
+    const ownSnap = await ownSnapshotAsync(agent, bot, decision, historyOf)
+    if (ownSnap !== undefined) front.push(ownSnap)
+    const snapshot = member ? await groupSnapshotAsync(agent, roomId, bot, decision, historyOf) : undefined
     if (snapshot !== undefined) front.push(snapshot)
-    const update = memoryUpdate(agent.id, bot, member ? roomId : undefined)
+    const ownUnavailable = ownSnap?.source?.pending === true || ownSnap?.source?.failed === true
+    const update = ownUnavailable
+      ? undefined
+      : await memoryUpdateAsync(agent, bot, member ? roomId : undefined, {
+          groupRefreshed: isGroupMemory(snapshot),
+          historyOf,
+        })
     if (update !== undefined) front.push(update)
-    const recalled = autoRecall(agent, bot, member ? roomId : undefined, decision)
+    const recalled = await autoRecallAsync(agent, bot, member ? roomId : undefined, decision, front, historyOf)
     if (recalled !== undefined) front.push(recalled)
+    if (roomId !== undefined) {
+      return { ...decision, messages: [...front, ...decision.messages].map(message => projectMemoryMessage(roomId, message)) }
+    }
     return front.length === 0 ? decision : { ...decision, messages: [...front, ...decision.messages] }
   })
 
-  // Topic entries that share enough with what was just said, once per conversation part.
-  // MEMORY.md is in view already. Off when the user turns it off.
+  // Topic entries (plus any MEMORY.md entries omitted by the 2% prompt cap) that share
+  // enough with what was just said, once per conversation part. Off when the user turns it off.
   const isRecalled = message => message?.source?.kind === MEMORY_RECALL_SOURCE
-  const SAID = new Set(['user', 'schedule', 'bot'])
-  function autoRecall(agent, bot, roomId, decision) {
+  const isRecallTrigger = (message) => {
+    if (message?.role !== 'user') return false
+    const kind = message.source?.kind
+    if (kind === 'user' || kind === 'schedule' || kind === REPLY_KIND) return true
+    if (kind !== 'bot') return false
+    if (message.source?.handoff === true) return false
+    return message.source?.role !== 'kickoff' && message.source?.role !== 'task-handoff'
+  }
+  const GROUP_ROUND_START = /This round so far[^\n]*:\n/g
+  const GROUP_ROUND_EMPTY = /(?:^|\n\n)Nothing new in this round since your last message\.(?:\n\n|$)/
+  const GROUP_ROUND_END = /\n\n(?:Conversations the user referenced in this round:|Still at work on |Members answer this message |Called together with you:|Also in this round:|Reply with your message for the group|Reply for the group)/
+  function recallQueryOf(message, { group = false } = {}) {
+    let raw = textOf(message.content)
+    if (raw.trim() === '') return ''
+    if (message.source?.kind === REPLY_KIND) {
+      try {
+        const parsed = JSON.parse(raw)
+        if (parsed?.kind === 'answer_to_pending_handoff') return ''
+        const parts = []
+        for (const q of parsed?.questions ?? []) if (typeof q?.question === 'string') parts.push(q.question)
+        for (const a of parsed?.answers ?? []) {
+          if (Array.isArray(a?.selected)) parts.push(...a.selected)
+          if (typeof a?.custom === 'string') parts.push(a.custom)
+        }
+        if (parts.length > 0) raw = parts.join(' ')
+      } catch { /* plain text reply */ }
+    }
+    if (group) {
+      let last
+      for (const match of raw.matchAll(GROUP_ROUND_START)) last = match
+      if (last !== undefined) {
+        const tail = raw.slice(last.index + last[0].length)
+        const end = GROUP_ROUND_END.exec(tail)
+        raw = (end === null ? tail : tail.slice(0, end.index)).trim()
+      } else if (GROUP_ROUND_EMPTY.test(raw)) {
+        return ''
+      }
+    }
+    if (raw.length <= AUTO_RECALL_QUERY_MAX) return raw
+    const head = Math.ceil(AUTO_RECALL_QUERY_MAX * 0.6)
+    const tail = AUTO_RECALL_QUERY_MAX - head
+    return `${raw.slice(0, head)}\n${raw.slice(-tail)}`
+  }
+  const mainEntriesAsync = async (scope) => {
+    const dir = dirOf(scope)
+    const main = await parsedFileAsync(dir, undefined, mainCache.get(dir))
+    if (main === undefined) mainCache.delete(dir)
+    else mainCache.set(dir, main)
+    return main?.entries ?? []
+  }
+  async function omittedMainEntriesAsync(scope, bot, snapText) {
+    if (typeof snapText !== 'string' || !snapText.includes(OMITTED_ENTRIES_MARK)) return []
+    const tag = tagOf(scope, bot.id)
+    return (await mainEntriesAsync(scope))
+      .filter((entry) => {
+        const id = entryId(entry)
+        return !snapText.includes(`[${id}]`) && !snapText.includes(`[${id} · `)
+      })
+      .map(entry => ({ ...entry, tag }))
+  }
+  async function autoRecallAsync(agent, bot, roomId, decision, front = [], historyOf) {
     if (state.prefs.memoryAutoRecall === false) return undefined
-    const said = decision.messages.findLast(message => message?.role === 'user' && SAID.has(message.source?.kind))
-    const query = said === undefined ? '' : textOf(said.content).slice(0, AUTO_RECALL_QUERY_MAX)
+    const said = decision.messages.findLast(isRecallTrigger)
+    const query = said === undefined ? '' : recallQueryOf(said, { group: roomId !== undefined })
     if (query.trim() === '') return undefined
-    let history = []
-    try { history = agent.session?.deriveMessages?.() ?? [] } catch { /* nothing to look in */ }
-    const shown = new Set(history.filter(isRecalled).flatMap(message => message.source.ids ?? []))
+    const epoch = contextRuntime.epochOf(agent.id)
+    const history = historyOf !== undefined
+      ? historyOf()
+      : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
+    const shown = new Set(
+      history
+        .filter(message => isRecalled(message) && (epoch === 0 || (message.source?.epoch ?? 0) >= epoch))
+        .flatMap(message => message.source.ids ?? []),
+    )
     const own = ownScope(bot.id)
     const scopes = [own, ...(roomId === undefined ? [] : [groupScope(roomId)]), TEAM]
-    let topicEntries
+    let candidates
     try {
-      topicEntries = scopes.flatMap(scope => recallEntries(scope).map(entry => ({ ...entry, tag: tagOf(scope, bot.id) })))
+      const perScope = await Promise.all(scopes.map(async scope => (await recallEntriesAsync(scope)).map(entry => ({ ...entry, tag: tagOf(scope, bot.id) }))))
+      candidates = perScope.flat()
+      // Also surface MEMORY.md entries that were omitted by the 2% resident window cap.
+      const ownMsg = [...history, ...front, ...decision.messages].findLast(message => isOwnMemory(message) && message.source?.pending !== true && message.source?.failed !== true)
+      const ownSnap = ownMsg !== undefined
+        ? textOf(ownMsg.content)
+        : ownSnapshots.get(agent.id) ?? frozen.get(agent.id) ?? (await existsAsync(snapshotPath(agent.id)) ? (await sectionReadAsync(snapshotPath(agent.id))).text : '')
+      if (ownSnap.includes(OMITTED_ENTRIES_MARK)) {
+        const splitAt = ownSnap.indexOf('## Team memory')
+        const ownPart = splitAt === -1 ? ownSnap : ownSnap.slice(0, splitAt)
+        const teamPart = splitAt === -1 ? '' : ownSnap.slice(splitAt)
+        const [ownOmitted, teamOmitted] = await Promise.all([
+          omittedMainEntriesAsync(own, bot, ownPart),
+          omittedMainEntriesAsync(TEAM, bot, teamPart),
+        ])
+        candidates.push(...ownOmitted, ...teamOmitted)
+      }
+      if (roomId !== undefined) {
+        const groupMsg = [...history, ...front, ...decision.messages].findLast(isGroupMemory)
+        const groupSnap = groupMsg === undefined ? '' : textOf(groupMsg.content)
+        if (groupSnap.includes(OMITTED_ENTRIES_MARK)) candidates.push(...await omittedMainEntriesAsync(groupScope(roomId), bot, groupSnap))
+      }
     } catch (error) {
       rt.warn('ds-bot: memory recall for %s not read: %s', bot.name, error?.message ?? error)
       return undefined
     }
     const day = today()
-    const open = topicEntries.filter(entry => !isExpired(entry, day) && !shown.has(entryId(entry)))
+    const open = candidates.filter(entry => !isExpired(entry, day) && !shown.has(entryId(entry)))
     const picked = []
     let used = 0
-    for (const { entry } of pickRecalled(rankEntries(open, query), AUTO_RECALL_MAX)) {
-      const line = `- (${entry.tag} · ${entry.file.topic}) ${promptEntry(entry).slice(2)}`
+    for (const { entry } of pickRecalled(rankEntries(open, query), AUTO_RECALL_MAX, query)) {
+      const line = `- (${entry.tag} · ${entry.file.topic ?? MAIN}) ${promptEntry(entry).slice(2)}`
       if (used + line.length > AUTO_RECALL_TEXT_MAX) break
       used += line.length
       picked.push({ line, id: entryId(entry) })
@@ -1009,51 +2286,260 @@ export function install(rt) {
     const text = [RECALL_HEADING, RECALL_NOTE, '', ...picked.map(item => item.line)].join('\n')
     return createUserMessage({
       content: [{ type: 'text', text }],
-      source: { kind: MEMORY_RECALL_SOURCE, form: 'snapshot', ids: picked.map(item => item.id), sections: [{ name: MEMORY_RECALL_SOURCE, text }] },
+      source: { kind: MEMORY_RECALL_SOURCE, form: 'snapshot', epoch, ids: picked.map(item => item.id), sections: [{ name: MEMORY_RECALL_SOURCE, text }] },
     })
   }
 
-  function groupSnapshot(agent, roomId, bot, decision) {
-    if (sectionFor(agent.id).includes(GROUP_HEADING) || decision.messages.some(isGroupMemory)) return undefined
+  const SNAPSHOT_READ_ATTEMPTS = 3
+  const snapshotStatAsync = async (path) => {
     try {
-      if (agent.session?.deriveMessages?.().some(isGroupMemory)) return undefined
-    } catch { /* no history to look in: the snapshot goes in */ }
-    const group = groupSection(roomId, bot)
-    if (group.failed) return undefined
-    return createUserMessage({
-      content: [{ type: 'text', text: group.text }],
-      source: { kind: GROUP_MEMORY_SOURCE, form: 'snapshot', sections: [{ name: GROUP_MEMORY_SOURCE, text: group.text }] },
+      const s = await stat(path, { bigint: true })
+      return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
+    } catch (error) {
+      if (error?.code === 'ENOENT') return ''
+      return null
+    }
+  }
+
+  async function ownSnapshotAsync(agent, bot, decision, historyOf) {
+    if ((await sectionForAsync(agent.id)).includes(OWN_HEADING)) return undefined
+    const epoch = contextRuntime.epochOf(agent.id)
+    if (decision.messages.some(message => isOwnMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
+    const history = historyOf !== undefined
+      ? historyOf()
+      : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
+    if (history.some(message => isOwnMemory(message) && isCommittedInEpoch(message, epoch))) return undefined
+    // Serialize within this runtime via `queued()` AND bracket the read with
+    // pre/post `pendingChangeAsync()` + `MEMORY.md` stat checks so even a read-only
+    // runtime sharing disk with another writer runtime can never freeze an
+    // uncommitted `MEMORY.md` edit whose `pending.json` appeared mid-read.
+    const result = await queued(async () => {
+      const ownPaths = [join(dirOf(ownScope(bot.id)), MAIN), join(dirOf(TEAM), MAIN)]
+      const ownKeys = new Set([scopeKey(ownScope(bot.id)), scopeKey(TEAM)])
+      for (let attempt = 0; attempt < SNAPSHOT_READ_ATTEMPTS; attempt += 1) {
+        const pendingBefore = await pendingChangeAsync()
+        if (pendingBefore.pending === true || pendingBefore.failed === true) return { pending: pendingBefore }
+        const statsBefore = await Promise.all(ownPaths.map(snapshotStatAsync))
+        const cursor = await cursorBeforeReadAsync(ownKeys, await botJournalPathsAsync(bot.id))
+        const own = await ownMemoryBodyAsync(bot)
+        const pendingAfter = await pendingChangeAsync()
+        if (pendingAfter.pending === true || pendingAfter.failed === true) return { pending: pendingAfter }
+        if (own.failed) return { cursor, own }
+        const statsAfter = await Promise.all(ownPaths.map(snapshotStatAsync))
+        if (statsBefore.every((before, i) => before !== null && before === statsAfter[i])) {
+          return { cursor, own }
+        }
+      }
+      return { pending: { unstable: true } }
     })
+    if (result.pending !== undefined) {
+      if (result.pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
+      const text = 'Memory is unavailable until its pending change has been recovered. Use bot_recall after recovery.'
+      return createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: OWN_MEMORY_SOURCE, form: 'snapshot', epoch, pending: true, sections: [{ name: OWN_MEMORY_SOURCE, text }] },
+      })
+    }
+    const { cursor, own } = result
+    if (!own.failed) {
+      ownSnapshots.set(agent.id, own.text)
+      await markSeenAsync(agent.id, cursor.time, cursor.ids)
+    }
+    return createUserMessage({
+      content: [{ type: 'text', text: own.text }],
+      source: {
+        kind: OWN_MEMORY_SOURCE,
+        form: 'snapshot',
+        epoch,
+        ...(own.failed ? { failed: true } : { watermark: { time: cursor.time, ids: [...cursor.ids] } }),
+        sections: [{ name: OWN_MEMORY_SOURCE, text: own.text }],
+      },
+    })
+  }
+
+  async function groupSnapshotAsync(agent, roomId, bot, decision, historyOf) {
+    const epoch = contextRuntime.epochOf(agent.id)
+    if ((await sectionForAsync(agent.id)).includes(GROUP_HEADING)) return undefined
+    const history = historyOf !== undefined
+      ? historyOf()
+      : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
+    const latest = predicate => {
+      const current = message => predicate(message) && isCommittedInEpoch(message, epoch)
+      return decision.messages.findLast(current) ?? history.findLast(current)
+    }
+    if (latest(isGroupMemory) !== undefined) {
+      const note = latest(message => isGroupMemory(message) || isGroupReviewNote(message))
+      const previousReview = note.source.memoryReview ?? textOf(note.content).includes(groupNote(true))
+      const memoryReview = reviewOn()
+      if (previousReview === memoryReview) return undefined
+      const text = groupNote(memoryReview)
+      return createUserMessage({
+        content: [{ type: 'text', text }],
+        source: {
+          kind: GROUP_REVIEW_SOURCE,
+          form: 'snapshot',
+          epoch,
+          memoryReview,
+          sections: [{ name: GROUP_REVIEW_SOURCE, text }],
+        },
+      })
+    }
+    const result = await queued(async () => {
+      const groupMainPath = join(dirOf(groupScope(roomId)), MAIN)
+      const groupKeys = new Set([scopeKey(groupScope(roomId))])
+      for (let attempt = 0; attempt < SNAPSHOT_READ_ATTEMPTS; attempt += 1) {
+        const pendingBefore = await pendingChangeAsync()
+        if (pendingBefore.pending === true || pendingBefore.failed === true) return { pending: pendingBefore }
+        const statBefore = await snapshotStatAsync(groupMainPath)
+        const groupCursor = await cursorBeforeReadAsync(groupKeys, [journalPath])
+        const group = await groupSectionAsync(roomId, bot)
+        const pendingAfter = await pendingChangeAsync()
+        if (pendingAfter.pending === true || pendingAfter.failed === true) return { pending: pendingAfter }
+        if (group.failed) return { groupCursor, group }
+        const statAfter = await snapshotStatAsync(groupMainPath)
+        if (statBefore !== null && statBefore === statAfter) {
+          return { groupCursor, group }
+        }
+      }
+      return { pending: { unstable: true } }
+    })
+    if (result.pending !== undefined) {
+      if (result.pending.pending === true) void recover().catch(error => rt.warn('ds-bot: memory recovery failed: %s', error?.message ?? error))
+      return undefined
+    }
+    const { groupCursor, group } = result
+    const review = reviewOn()
+    if (group.failed) return undefined
+    const text = [GROUP_HEADING, groupNote(review), '', ...group.entries].join('\n')
+    groupSeen.set(agent.id, groupCursor)
+    return createUserMessage({
+      content: [{ type: 'text', text }],
+      source: {
+        kind: GROUP_MEMORY_SOURCE,
+        form: 'snapshot',
+        epoch,
+        memoryReview: review,
+        watermark: { time: groupCursor.time, ids: [...groupCursor.ids] },
+        sections: [{ name: GROUP_MEMORY_SOURCE, text }],
+      },
+    })
+  }
+
+  const rowAfter = (row, cursor) => row.time > cursor.time || (cursor.ids !== undefined && row.time === cursor.time && !cursor.ids.has(row.id))
+  const advanceCursor = (cursor, rows) => {
+    let time = cursor.time
+    let ids = cursor.ids === undefined ? undefined : new Set(cursor.ids)
+    for (const row of rows) {
+      if (row.time > time) {
+        time = row.time
+        ids = new Set([row.id])
+      } else if (row.time === time && ids !== undefined) {
+        ids.add(row.id)
+      }
+    }
+    return { time, ids }
+  }
+  const allRowsFromAsync = async (paths) => {
+    const byId = new Map()
+    const lists = await Promise.all(paths.map(path => journalRowsAsync(path)))
+    for (const list of lists) {
+      for (const row of list) {
+        if (typeof row?.id === 'string' && typeof row.time === 'string') byId.set(row.id, row)
+      }
+    }
+    return [...byId.values()].sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0))
   }
 
   // What changed in the memory a Session has in view since it last looked, as a message
   // of its own at the end of the conversation: the prompt above stays byte for byte, so
   // the provider's prefix cache holds. A Session's own writes are not news to it.
-  function memoryUpdate(sessionId, bot, roomId) {
-    const seen = seenOf(sessionId)
-    const now = new Date().toISOString()
-    if (seen === undefined) {
-      markSeen(sessionId, now)
-      return undefined
-    }
+  async function memoryUpdateAsync(agent, bot, roomId, { groupRefreshed = false, historyOf } = {}) {
+    const sessionId = agent.id
     const own = ownScope(bot.id)
     const keys = new Set([scopeKey(own), scopeKey(TEAM), ...(roomId === undefined ? [] : [scopeKey(groupScope(roomId))])])
+    const paths = await botJournalPathsAsync(bot.id)
+    let seen = await seenOfAsync(sessionId)
+    let seenIds = seenAtIds.get(sessionId)
+    if (seen === undefined || seenIds === undefined) {
+      const history = historyOf !== undefined
+        ? historyOf()
+        : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
+      const latestOwn = history.findLast(message =>
+        (isOwnMemory(message) && typeof message?.source?.watermark?.time === 'string')
+        || (message?.source?.kind === MEMORY_UPDATE_SOURCE && typeof message?.source?.ownWatermark?.time === 'string'))
+      const ownWm = latestOwn?.source?.kind === MEMORY_UPDATE_SOURCE ? latestOwn.source.ownWatermark : latestOwn?.source?.watermark
+      if (typeof ownWm?.time === 'string') {
+        if (seen === undefined) {
+          seen = ownWm.time
+          seenTimes.set(sessionId, seen)
+        }
+        if (seenIds === undefined && ownWm.time === seen && Array.isArray(ownWm.ids)) {
+          seenIds = new Set(ownWm.ids)
+          seenAtIds.set(sessionId, seenIds)
+        }
+      }
+    }
+    if (seen === undefined) {
+      const initial = await cursorBeforeReadAsync(keys, paths)
+      await markSeenAsync(sessionId, initial.time, initial.ids)
+      return undefined
+    }
     try {
-      for (const path of new Set([journalPath, journalFor(scopeKey(own), 'read').path])) readTail(path)
+      await Promise.all(paths.map(path => readTailAsync(path)))
     } catch (error) {
       rt.warn('ds-bot: memory update for %s not read: %s', bot.name, error?.message ?? error)
       return undefined
     }
-    const changes = recentRows
-      .filter(row => row.time > seen && keys.has(row.scope) && row.session !== sessionId)
-      .flatMap(updateChanges)
-    if (changes.length === 0) return undefined
-    markSeen(sessionId, changes.at(-1).time)
-    const text = updateText(changes, bot)
-    return createUserMessage({
-      content: [{ type: 'text', text }],
-      source: { kind: MEMORY_UPDATE_SOURCE, form: 'snapshot', sections: [{ name: MEMORY_UPDATE_SOURCE, text }] },
+    const baseCursor = { time: seen, ids: seenIds }
+    let gCursor
+    if (roomId !== undefined) {
+      gCursor = groupSeen.get(sessionId)
+      if (gCursor === undefined) {
+        const history = historyOf !== undefined
+          ? historyOf()
+          : (() => { try { return agent.session?.deriveMessages?.() ?? [] } catch { return [] } })()
+        const latest = history.findLast(message =>
+          (isGroupMemory(message) && typeof message?.source?.watermark?.time === 'string')
+          || (message?.source?.kind === MEMORY_UPDATE_SOURCE && typeof message?.source?.groupWatermark?.time === 'string'))
+        const wm = latest?.source?.kind === MEMORY_UPDATE_SOURCE ? latest.source.groupWatermark : latest?.source?.watermark
+        if (typeof wm?.time === 'string') {
+          gCursor = { time: wm.time, ids: new Set(Array.isArray(wm.ids) ? wm.ids : []) }
+          groupSeen.set(sessionId, gCursor)
+        }
+      }
+    }
+    const earliestNeeded = gCursor !== undefined && gCursor.time < baseCursor.time ? gCursor.time : baseCursor.time
+    const rows = needsFullScan(paths, earliestNeeded)
+      ? await allRowsFromAsync(paths)
+      : recentRows
+    const matched = rows.filter((row) => {
+      if (!keys.has(row.scope) || row.session === sessionId) return false
+      if (row.scope.startsWith('group:')) {
+        if (groupRefreshed) return gCursor !== undefined && rowAfter(row, gCursor)
+        return rowAfter(row, gCursor ?? baseCursor)
+      }
+      return rowAfter(row, baseCursor)
     })
+    const changes = matched.flatMap(updateChanges)
+    if (changes.length === 0) return undefined
+    const ownTeamMatched = matched.filter(row => !row.scope.startsWith('group:'))
+    const groupMatched = matched.filter(row => row.scope.startsWith('group:'))
+    const nextGroup = groupMatched.length > 0 && gCursor !== undefined ? advanceCursor(gCursor, groupMatched) : undefined
+    const nextBase = advanceCursor(baseCursor, gCursor !== undefined ? ownTeamMatched : matched)
+    const text = updateText(changes, bot)
+    const message = createUserMessage({
+      content: [{ type: 'text', text }],
+      source: {
+        kind: MEMORY_UPDATE_SOURCE,
+        form: 'snapshot',
+        ownWatermark: { time: nextBase.time, ...(nextBase.ids === undefined ? {} : { ids: [...nextBase.ids] }) },
+        ...(nextGroup === undefined ? {} : { groupWatermark: { time: nextGroup.time, ...(nextGroup.ids === undefined ? {} : { ids: [...nextGroup.ids] }) } }),
+        sections: [{ name: MEMORY_UPDATE_SOURCE, text }],
+      },
+    })
+    if (nextGroup !== undefined) groupSeen.set(sessionId, nextGroup)
+    await markSeenAsync(sessionId, nextBase.time, nextBase.ids)
+    return message
   }
 
   const rowEntry = line => splitMeta(String(line ?? '').replace(/^\s*[-*]\s+/, ''))
@@ -1101,10 +2587,31 @@ export function install(rt) {
     return bot === undefined ? undefined : { bot, sessionId, roomId: roomIdOf(sessionId) }
   }
 
+  // Resolves background task ownership for active tasks, recently settled tasks
+  // (moved to pastOwners by settleTask -> rt.save() before agent/status: idle), and
+  // archived task segments so source anchors and review routing never lose taskId.
+  function taskOwnerOf(sessionId) {
+    const active = rt.taskOwners?.get(sessionId)
+    if (active !== undefined) return active
+    const past = rt.pastOwners?.get(sessionId)
+    const bot = past?.botId === undefined ? undefined : rt.botOf(past.botId)
+    for (const task of bot?.tasks ?? []) {
+      if (task?.sessionId === sessionId || task?.segments?.some(segment => segment?.sessionId === sessionId)) {
+        return {
+          botId: bot.id,
+          taskId: task.id,
+          ...(typeof task.roomId === 'string' && task.roomId !== '' ? { roomId: task.roomId } : {}),
+        }
+      }
+    }
+    return undefined
+  }
+
   // Where the caller learned it: the anchor of the latest message to it in this part,
   // which read_own_chat opens, or the group and the time.
   async function sourceOf(sessionId) {
-    const owner = rt.groupOwners.get(sessionId) ?? (rt.taskOwners?.get(sessionId)?.roomId !== undefined ? rt.taskOwners.get(sessionId) : undefined)
+    const taskOwner = taskOwnerOf(sessionId)
+    const owner = rt.groupOwners.get(sessionId) ?? (taskOwner?.roomId !== undefined ? taskOwner : undefined)
     if (owner !== undefined) {
       const room = rt.roomOf(owner.roomId)
       return room === undefined ? 'group ?' : `group "${room.name}" #${room.seq}`
@@ -1122,6 +2629,9 @@ export function install(rt) {
         }
       }
     } catch { /* no history to point at: the time stands in */ }
+    if (taskOwner !== undefined) {
+      return seq === undefined ? `task ${taskOwner.taskId} ${rt.clock(Date.now())}` : `task ${taskOwner.taskId} #${seq}`
+    }
     return seq === undefined ? `part ${number} ${rt.clock(Date.now())}` : `part ${number} #${seq}`
   }
   const metaFor = async (caller, scope) => ({
@@ -1190,8 +2700,9 @@ export function install(rt) {
       if (error) throw refused(error)
       const replace = String(args.replace ?? '').trim()
       try {
+        const clearUntil = args.until === '' || args.until === null
         const until = cleanDay(args.until)
-        const meta = { ...await metaFor(context.caller, context.scope), ...(until === undefined ? {} : { until }), ...(args.pin === true ? { pinned: 'user' } : {}) }
+        const meta = { ...await metaFor(context.caller, context.scope), ...(clearUntil ? { until: undefined } : until === undefined ? {} : { until }), ...(args.pin === true ? { pinned: 'user' } : {}) }
         const shared = context.scope.kind === 'team' && args.always !== true && topic === undefined ? TEAM_SHARED : args.always === true && context.scope.kind === 'team' ? undefined : topic
         const result = replace === ''
           ? await addEntry({ ...context, topic: shared, text, meta })
@@ -1210,6 +2721,7 @@ export function install(rt) {
     parameters: {
       entry: { type: 'string', required: true, description: 'The entry to remove: its text, or a part only it contains' },
       topic: TOPIC_WHERE,
+      always: { type: 'boolean', description: 'Set true to remove an entry from the always-loaded team MEMORY.md (required for team resident entries)' },
       scope: SCOPE_WRITE,
     },
     output,
@@ -1220,7 +2732,7 @@ export function install(rt) {
       const { topic, error } = topicArg(args.topic)
       if (error) throw refused(error)
       try {
-        return (await removeEntry({ ...context, topic, match: args.entry })).message
+        return (await removeEntry({ ...context, topic, match: args.entry, topicOnly: context.scope.kind === 'team' && args.always !== true })).message
       } catch (failure) {
         throw writeFailure(failure)
       }
@@ -1255,6 +2767,8 @@ export function install(rt) {
       const caller = callerOf(exec, true)
       if (caller === undefined) return 'Only Bots on the team keep a memory.'
       const self = caller.bot.id
+      if (caller.roomId !== undefined) await rt.loadSecrets?.()
+      const project = value => projectMemory(caller.roomId, value)
       const { scopes, error } = readScopes(args.scope, self, caller.roomId)
       if (error) return error
       const wantsTopic = args.topic !== undefined && String(args.topic).trim() !== ''
@@ -1262,56 +2776,81 @@ export function install(rt) {
       const searching = !wantsTopic && query !== ''
       let loaded
       try {
-        loaded = await settled(() => scopes.map(scope => ({ scope, tag: tagOf(scope, self), label: labelOf(scope, self), ...(searching ? { entries: searchEntries(scope) } : { files: loadScope(scope) }) })))
+        loaded = await settled(async () => Promise.all(scopes.map(async scope => ({
+          scope,
+          tag: tagOf(scope, self),
+          label: labelOf(scope, self),
+          ...(searching ? { entries: await searchEntriesAsync(scope) } : { files: await loadScopeAsync(scope) }),
+        }))))
       } catch (failure) {
-        return failure.message
+        return project(failure.message)
       }
       if (wantsTopic) {
         const topic = cleanTopic(args.topic)
-        for (const { scope, label, files } of loaded) {
-          const file = files.find(item => item.topic === topic)
-          if (file !== undefined) return `Topic [[${topic}]] in ${label} (${sizeNote(file, scope)}):\n${file.content.trim() || '(empty)'}`
+        const matches = topic === undefined ? [] : loaded
+          .map(item => ({ ...item, file: item.files.find(entry => entry.topic === topic) }))
+          .filter(item => item.file !== undefined)
+        if (matches.length > 0) {
+          // Inside a group chat without an explicit scope, prefer the group's topic first
+          // (matching bot_remember/bot_forget) and always name any other matching scopes.
+          const explicitScope = args.scope !== undefined && String(args.scope).trim() !== ''
+          const ordered = !explicitScope && caller.roomId !== undefined
+            ? [...matches.filter(item => item.scope.kind === 'group'), ...matches.filter(item => item.scope.kind !== 'group')]
+            : matches
+          const [primary, ...others] = ordered
+          const scopeArg = item => (item.scope.kind === 'bot' ? (item.scope.botId === self ? 'own' : item.tag) : item.scope.kind)
+          const also = others.length > 0
+            ? `\n\n(Also found topic [[${topic}]] in ${others.map(item => `${item.label} (scope "${scopeArg(item)}")`).join(', ')}.)`
+            : ''
+          return project(`Topic [[${topic}]] in ${primary.label} (${sizeNote(primary.file, primary.scope)}):\n${primary.file.content.trim() || '(empty)'}${also}`)
         }
         const known = loaded.flatMap(({ tag, files }) => files.filter(file => file.topic).map(file => `[[${file.topic}]] (${tag})`))
-        return `No topic [[${String(args.topic).slice(0, 60)}]] there. Topics: ${known.join(', ') || 'none yet'}.`
+        return project(`No topic [[${String(args.topic).slice(0, 60)}]] there. Topics: ${known.join(', ') || 'none yet'}.`)
       }
+      const day = today()
       const where = (tag, file) => `${tag} · ${file.topic === undefined ? MAIN : `[[${file.topic}]]`}`
+      const formatRecallLine = (tag, file, entry) => `[${where(tag, file)}] ${formatEntry(entry.text, entry.meta).slice(2)}${isExpired(entry, day) ? ' [expired]' : ''}`
       if (!searching) {
-        return loaded.map(({ scope, tag, label, files }) => {
+        return project(loaded.map(({ scope, tag, label, files }) => {
           const [main, ...topics] = files
           return [
             `${capital(label)}: ${MAIN} has ${main.entries.length} entries (${sizeNote(main, scope)})${topics.length > 0 ? `; topics ${topics.map(file => `[[${file.topic}]] (${file.entries.length})`).join(', ')}` : '; no topics'}.`,
-            ...main.entries.map(entry => `[${where(tag, main)}] ${formatEntry(entry.text, entry.meta).slice(2)}`),
+            ...main.entries.map(entry => formatRecallLine(tag, main, entry)),
           ].join('\n')
-        }).join('\n\n')
+        }).join('\n\n'))
       }
       // The cap is on the user's own words, each counted once, so a long phrase's
-      // pairs do not push its end or later words out. A run of Han characters has
-      // no spaces to split on: the word itself is a term, so an entry holding the
-      // whole phrase outranks one holding only its parts; its character pairs
-      // stand for the words inside it, and a Latin part of a mixed word is a
-      // term too.
+      // pairs do not push its end or later words out. Full-corpus BM25 IDF is computed
+      // across every entry in the caller's visible scopes so rare domain terms outrank
+      // frequent filler bigrams, while active entries always precede expired ones.
       const words = [...new Set(squash(query).split(' ').filter(Boolean))].slice(0, QUERY_TERMS_MAX)
-      const terms = [...new Set(words.flatMap((word) => {
-        if (!/[\u4e00-\u9fff]/.test(word)) return [word]
+      const groups = words.map((word) => {
+        if (!/[\u4e00-\u9fff]/.test(word)) return { word, terms: [word] }
         const parts = new Set(word.match(/[a-z0-9]+/g) ?? [])
         for (const run of word.match(/[\u4e00-\u9fff]{2,}/g) ?? []) for (let at = 0; at + 1 < run.length; at += 1) parts.add(run.slice(at, at + 2))
-        return [word, ...parts]
-      }))]
-      const scored = loaded.flatMap(({ tag, entries }) => entries.map((entry) => {
+        return { word, terms: [...new Set([word, ...parts])] }
+      })
+      const allLoaded = loaded.flatMap(({ tag, entries }) => entries.map(entry => ({ entry, tag })))
+      const scores = new Map(rankEntries(allLoaded.map(item => item.entry), query).map(hit => [hit.entry, hit.score]))
+      const scored = allLoaded.map(({ entry, tag }) => {
         const hay = squash(`${entry.text} ${entry.file.topic ?? ''}`)
-        return { entry, tag, count: terms.filter(term => hay.includes(term)).length }
-      })).filter(hit => hit.count > 0)
-      const every = scored.filter(hit => hit.count === terms.length)
-      const scores = new Map(rankEntries(scored.map(hit => hit.entry), query).map(hit => [hit.entry, hit.score]))
-      const hits = (every.length > 0 ? every : scored).sort((a, b) => b.count - a.count || (scores.get(b.entry) ?? 0) - (scores.get(a.entry) ?? 0)).slice(0, RECALL_MAX)
+        const exactWords = groups.filter(group => hay.includes(group.word)).length
+        const matchedGroups = groups.filter(group => group.terms.some(term => hay.includes(term))).length
+        const termCount = groups.reduce((sum, group) => sum + group.terms.filter(term => hay.includes(term)).length, 0)
+        const bm25 = scores.get(entry) ?? 0
+        return { entry, tag, exactWords, matchedGroups, termCount, bm25, expired: isExpired(entry, day) }
+      }).filter(hit => hit.termCount > 0 || hit.bm25 > 0)
+      const every = scored.filter(hit => hit.exactWords === groups.length)
+      const hits = (every.length > 0 ? every : scored)
+        .sort((a, b) => Number(a.expired) - Number(b.expired) || b.exactWords - a.exactWords || b.matchedGroups - a.matchedGroups || b.bm25 - a.bm25 || b.termCount - a.termCount)
+        .slice(0, RECALL_MAX)
       const names = loaded.map(item => item.label)
       const labels = names.length > 2 ? `${names.slice(0, -1).join(', ')}, and ${names.at(-1)}` : names.join(' and ')
-      if (hits.length === 0) return `Nothing in ${labels} mentions "${query}". read_own_chat searches what was said.`
-      return [
+      if (hits.length === 0) return project(`Nothing in ${labels} mentions "${query}". read_own_chat searches what was said.`)
+      return project([
         every.length > 0 ? `Entries with "${query}" in ${labels}:` : `No entry has all of "${query}"; entries with the most of these words:`,
-        ...hits.map(({ entry, tag }) => `[${where(tag, entry.file)}] ${formatEntry(entry.text, entry.meta).slice(2)}`),
-      ].join('\n')
+        ...hits.map(({ entry, tag }) => formatRecallLine(tag, entry.file, entry)),
+      ].join('\n'))
     },
   }))
 
@@ -1330,15 +2869,24 @@ export function install(rt) {
 
   // A Bot's memory calls run on what the Bot runs on: a local agent Bot's on its own
   // CLI and model (see botShot).
-  async function modelFor(bot) {
-    const ref = await rt.desiredModel(bot) ?? await rt.defaultModel()
-    const route = splitRef(ref)
+  async function modelFor(bot, reviewRoute) {
+    const own = splitRef(await rt.desiredModel(bot))
+    if (reviewRoute !== undefined && !rt.isLocalAgentRoute?.(own?.provider)) return reviewRoute
+    const route = own ?? splitRef(await rt.defaultModel())
     if (route === undefined) throw new Error('No model is available. Add one in Settings > Models.')
     return route
   }
+  const modelTimeoutMs = config.memoryModelTimeoutMs ?? MODEL_TIMEOUT_MS
   // The panel's model calls belong to the Bot or group whose memory they serve;
-  // without the tag the meter would file them under "other".
-  async function oneShot(route, system, text, tag) {
+  // without the tag the meter would file them under "other". Auxiliary memory calls
+  // can pass a dedicated `cacheKey` so their prompt_cache_key / session-id does not
+  // collide with the Bot's main chat session while usage still bills under `tag.sessionId`.
+  const shotSignal = (signal) => {
+    const timeout = AbortSignal.timeout(modelTimeoutMs)
+    return signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+  }
+  async function oneShot(route, system, text, tag, signal) {
+    signal?.throwIfAborted()
     const info = await ctx.llm.resolveModelInfo(route.provider, route.model).catch(() => undefined)
     const efforts = info?.reasoning?.efforts ?? []
     // Thinking counts against the same output budget as the answer, so ask for
@@ -1351,21 +2899,27 @@ export function install(rt) {
     const budgets = [first, retry]
     const messages = [{ role: 'user', content: [{ type: 'text', text }] }]
     if (tag !== undefined) rt.tagUsage?.(messages, tag)
+    const cacheSessionId = stableCacheKey(tag?.cacheKey) ?? tag?.sessionId
     let lastKind = 'stop'
     for (let attempt = 0; attempt < budgets.length; attempt += 1) {
+      signal?.throwIfAborted()
       const maxTokens = budgets[attempt]
       const callOptions = {
         provider: route.provider,
         model: route.model,
-        ...(tag?.sessionId === undefined ? {} : { sessionId: tag.sessionId }),
+        ...(cacheSessionId === undefined ? {} : { sessionId: cacheSessionId }),
         ...(effort === undefined ? {} : { reasoningEffort: effort }),
         system,
         messages,
         maxTokens,
-        signal: AbortSignal.timeout(MODEL_TIMEOUT_MS),
+        signal: shotSignal(signal),
       }
       const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
+      signal?.throwIfAborted()
       const finish = assembler.finish
+      // The only signal here is the time limit; the provider reports it as a bare
+      // "Request was aborted", which tells nobody that the model was too slow (#2026).
+      if (finish.kind === 'aborted' && callOptions.signal.aborted) throw new Error(`${route.provider}/${route.model} did not answer within ${modelTimeoutMs / 1000} s`)
       // A cancelled call is the caller's decision, not a route that may answer again.
       if (finish.kind === 'aborted') throw new Error(finish.failure?.message ?? 'aborted')
       if (finish.kind === 'error') {
@@ -1391,28 +2945,38 @@ export function install(rt) {
   // A served model can still refuse the call (a key without access, say), and
   // desiredModel only falls back for models that are not served; so a failed call
   // is tried once more on the profile default.
-  async function botShot(bot, system, text, tag) {
-    const own = await modelFor(bot)
+  async function botShot(bot, system, text, tag, { reviewRoute, signal } = {}) {
+    const route = await modelFor(bot, reviewRoute)
+    signal?.throwIfAborted()
     // A local agent CLI answers in a one-off read-only session; a fallback never
     // leaves the Bot's run mode.
-    if (rt.isLocalAgentRoute?.(own.provider) === true) {
-      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: own.provider, model: own.model, system, prompt: text, kind: tag?.kind ?? 'memory', signal: AbortSignal.timeout(MODEL_TIMEOUT_MS) }) ?? '').trim()
+    if (rt.isLocalAgentRoute?.(route.provider) === true) {
+      const reply = String(await rt.localAgentAsk(tag?.sessionId ?? rt.chatOf?.(bot.id) ?? bot.id, { route: route.provider, model: route.model, system, prompt: text, kind: tag?.kind ?? 'memory', signal: shotSignal(signal) }) ?? '').trim()
       // As on a model: an empty answer is no answer, so nothing saved is replaced by it.
-      if (reply === '') throw new Error(`${own.provider}/${own.model} wrote nothing; no answer was written`)
+      if (reply === '') throw new Error(`${route.provider}/${route.model} wrote nothing; no answer was written`)
       return reply
     }
+    if (reviewRoute !== undefined) return oneShot(route, system, text, tag, signal)
     try {
-      return await oneShot(own, system, text, tag)
+      return await oneShot(route, system, text, tag, signal)
     } catch (error) {
+      signal?.throwIfAborted()
       const fallback = splitRef(await rt.defaultModel())
-      if (fallback === undefined || (fallback.provider === own.provider && fallback.model === own.model)) throw error
+      if (fallback === undefined || (fallback.provider === route.provider && fallback.model === route.model)) throw error
       try {
-        return await oneShot(fallback, system, text, tag)
+        return await oneShot(fallback, system, text, tag, signal)
       } catch (again) {
+        signal?.throwIfAborted()
         const said = failure => failure?.message ?? String(failure)
-        throw new Error(`${own.provider}/${own.model}: ${said(error)}; ${fallback.provider}/${fallback.model}: ${said(again)}`)
+        throw new Error(`${route.provider}/${route.model}: ${said(error)}; ${fallback.provider}/${fallback.model}: ${said(again)}`)
       }
     }
+  }
+
+  const reviewShot = (bot, system, text, tag, signal) => {
+    const route = splitRef(state.prefs.memoryReviewModel)
+    const reviewRoute = route?.model && !rt.isLocalAgentRoute?.(route.provider) ? route : undefined
+    return botShot(bot, system, text, tag, { reviewRoute, signal })
   }
 
   /** @type {Map<string, {hash:string, text:string, at:number}>} */
@@ -1420,10 +2984,10 @@ export function install(rt) {
   const summarizing = new Map()
   const summaryFailures = new Map()
   const summaryPath = id => join(root, 'summaries', `${safeId(id)}.json`)
-  const savedSummary = (id) => {
+  const savedSummaryAsync = async (id) => {
     if (summaries.has(id)) return summaries.get(id)
     try {
-      const value = JSON.parse(readFileSync(summaryPath(id), 'utf8'))
+      const value = JSON.parse(await readFile(summaryPath(id), 'utf8'))
       if (typeof value?.hash === 'string' && typeof value.text === 'string') {
         summaries.set(id, value)
         return value
@@ -1431,7 +2995,76 @@ export function install(rt) {
     } catch { /* none yet */ }
     return undefined
   }
-  const linesFor = files => allEntries(files).map(entry => `- ${entry.file.topic ? `[[${entry.file.topic}]] ` : ''}${entry.text}`)
+  const formatSummaryLine = entry => `- ${entry.file.topic ? `[[${entry.file.topic}]] ` : ''}${entry.text}`
+  const activeLinesFor = (files, day) => allEntries(files).filter(entry => !isExpired(entry, day)).map(formatSummaryLine)
+
+  async function panelBudget(keeper) {
+    if (keeper !== undefined) await noteWindow(keeper).catch(() => {})
+    const usable = keeper === undefined ? undefined : windowUsable(keeper)
+    if (usable === undefined) return PANEL_MEMORY_DEFAULT
+    return Math.min(PANEL_MEMORY_MAX, Math.max(PANEL_MEMORY_MIN, Math.floor(usable * 0.25)))
+  }
+
+  // Fits MEMORY.md first, then takes newest entries round-robin across topics so every
+  // topic is represented inside the keeper's summary prompt budget.
+  function boundedSummaryLines(files, budget, day) {
+    const main = allEntries(files.slice(0, 1)).filter(entry => !isExpired(entry, day))
+    const topicBuckets = files.slice(1).map(file => file.entries
+      .filter(entry => !isExpired(entry, day))
+      .map(entry => ({ ...entry, file }))
+      .sort((a, b) => String(b.meta?.added ?? '').localeCompare(String(a.meta?.added ?? ''))))
+      .filter(bucket => bucket.length > 0)
+    const picked = []
+    let used = 0
+    for (const entry of main) {
+      const line = formatSummaryLine(entry)
+      if (picked.length > 0 && used + line.length > budget) continue
+      picked.push(line)
+      used += line.length
+    }
+    const totalTopic = topicBuckets.reduce((sum, bucket) => sum + bucket.length, 0)
+    let keptTopic = 0
+    let progressed = true
+    while (progressed) {
+      progressed = false
+      for (const bucket of topicBuckets) {
+        const entry = bucket.shift()
+        if (entry === undefined) continue
+        const line = formatSummaryLine(entry)
+        if (picked.length > 0 && used + line.length > budget) continue
+        picked.push(line)
+        used += line.length
+        keptTopic += 1
+        progressed = true
+      }
+    }
+    const omitted = totalTopic - keptTopic
+    if (omitted > 0) picked.push(`(${omitted} older topic entries omitted)`)
+    return picked
+  }
+
+  // Ranks topic entries by word overlap with the user's panel question (then newest) so
+  // memoryAsk stays within budget while prioritizing entries the user is asking about.
+  function boundedAskEntries(loadedScopes, question, budget) {
+    const main = []
+    const topics = []
+    for (const [tag, files] of loadedScopes) {
+      for (const entry of allEntries(files.slice(0, 1))) main.push({ ...entry, scope: tag })
+      for (const entry of allEntries(files.slice(1))) topics.push({ ...entry, scope: tag })
+    }
+    let used = main.reduce((sum, entry) => sum + entry.text.length, 0)
+    const asked = wordsOf(question)
+    const shared = entry => [...wordsOf(`${entry.text} ${entry.file.topic ?? ''}`)].filter(word => asked.has(word)).length
+    const ordered = topics.map((entry, at) => ({ entry, at, score: shared(entry) }))
+      .sort((a, b) => b.score - a.score || String(b.entry.meta?.added ?? '').localeCompare(String(a.entry.meta?.added ?? '')) || a.at - b.at)
+    const kept = new Set()
+    for (const { entry } of ordered) {
+      if (used + entry.text.length > budget) continue
+      used += entry.text.length
+      kept.add(entry)
+    }
+    return { numbered: [...main, ...topics.filter(entry => kept.has(entry))], left: topics.length - kept.size }
+  }
 
   // What a panel is about: a Bot (`botId`) or a group chat (`roomId`), the memory it
   // shows by tag, and the keeper, whose model writes the summary and answers. A group
@@ -1444,19 +3077,28 @@ export function install(rt) {
     }
     const bot = rt.botOf(String(body.botId ?? ''))
     if (bot === undefined) throw new Error('Unknown Bot')
-    return { id: bot.id, name: bot.name, group: false, keeper: bot, tag: { sessionId: rt.chatOf(bot.id), kind: 'memory' }, scopes: { own: ownScope(bot.id), team: TEAM } }
+    return { id: bot.id, name: bot.name, group: false, keeper: bot, tag: { sessionId: rt.chatOf(bot.id), kind: 'memory', cacheKey: `mem-panel:${bot.id}` }, scopes: { own: ownScope(bot.id), team: TEAM } }
   }
   const panelBody = panel => (panel.group ? { roomId: panel.id } : { botId: panel.id })
   const panelLabel = (panel, scope) => (scope.kind === 'team' ? 'the team memory' : panel.group ? 'the group memory' : `${panel.name}'s memory`)
 
-  function startSummary(panel, loaded, language, hash) {
+  function startSummary(panel, loaded, language, hash, day) {
     const { keeper } = panel
     const model = keeper.model
-    const request = panel.group
-      ? groupSummaryRequest({ name: panel.name, lines: linesFor(loaded.group), language })
-      : summaryRequest({ name: panel.name, own: linesFor(loaded.own), team: linesFor(loaded.team), language })
     const job = (async () => {
-      const text = await botShot(keeper, SUMMARY_SYSTEM, request, panel.tag)
+      const budget = await panelBudget(keeper)
+      if (panel.group && rt.groupVaultUnavailable?.()) return
+      const request = panel.group
+        ? groupSummaryRequest({ name: panel.name, lines: boundedSummaryLines(loaded.group, budget, day), language })
+        : summaryRequest({
+            name: panel.name,
+            own: boundedSummaryLines(loaded.own, Math.ceil(budget * 0.7), day),
+            team: boundedSummaryLines(loaded.team, Math.floor(budget * 0.3), day),
+            language,
+          })
+      const raw = await botShot(keeper, SUMMARY_SYSTEM, projectMemory(panel.group ? panel.id : undefined, request), panel.tag)
+      if (panel.group && rt.groupVaultUnavailable?.()) return
+      const text = panel.group ? rt.redactGroupVault?.(panel.tag.sessionId, raw) ?? raw : raw
       const value = { hash, text: text.slice(0, SUMMARY_TEXT_MAX), at: Date.now() }
       summaries.set(panel.id, value)
       summaryFailures.delete(panel.id)
@@ -1473,30 +3115,37 @@ export function install(rt) {
   // retrying on every poll.
   async function memoryView(body) {
     const panel = panelOf(body)
-    const loaded = await settled(() => Object.fromEntries(Object.entries(panel.scopes).map(([tag, scope]) => [tag, loadScope(scope)])))
+    if (panel.group) await rt.loadSecrets?.()
+    const project = value => projectMemory(panel.group ? panel.id : undefined, value)
+    const day = today()
+    const loaded = await settled(async () => Object.fromEntries(await Promise.all(Object.entries(panel.scopes).map(async ([tag, scope]) => [tag, await loadScopeAsync(scope)]))))
     const entries = Object.entries(loaded).flatMap(([tag, files]) => panelEntries(files, tag))
+    const activeCount = entries.filter(entry => !entry.expired).length
     const language = languageNow()
-    const hash = createHash('sha256').update(JSON.stringify([language, ...Object.values(loaded).map(linesFor)])).digest('hex')
-    const saved = savedSummary(panel.id)
+    const hash = createHash('sha256').update(JSON.stringify([language, ...Object.values(loaded).map(files => activeLinesFor(files, day))])).digest('hex')
+    const [saved, tidy] = await Promise.all([savedSummaryAsync(panel.id), tidyViewAsync(panel.scopes)])
     const prior = summaryFailures.get(panel.id)
     const failed = prior?.hash === hash && prior.model === panel.keeper?.model ? prior : undefined
     const wanted = body.regenerate === true || (body.summarize === true && saved?.hash !== hash && failed === undefined)
-    if (wanted && entries.length > 0 && panel.keeper !== undefined && !summarizing.has(panel.id)) startSummary(panel, loaded, language, hash)
+    if (wanted && activeCount > 0 && panel.keeper !== undefined && !summarizing.has(panel.id)) startSummary(panel, loaded, language, hash, day)
     return {
       ...panelBody(panel),
-      entries,
+      entries: entries.map(entry => ({ ...entry, text: project(entry.text), topic: project(entry.topic), by: project(entry.by), source: project(entry.source) })),
       sizes: Object.fromEntries(Object.entries(loaded).map(([tag, files]) => [tag, bodySize(files[0])])),
       limits: { ...MEMORY_LIMITS, ...Object.fromEntries(Object.entries(panel.scopes).map(([tag, scope]) => [tag, mainLimit(scope)])) },
-      summary: entries.length > 0 && saved !== undefined ? { text: saved.text, at: saved.at } : null,
-      fresh: entries.length === 0 || saved?.hash === hash,
+      summary: activeCount > 0 && saved !== undefined ? {
+        text: panel.group ? rt.redactGroupVault?.(panel.tag.sessionId, saved.text) ?? saved.text : saved.text,
+        at: saved.at,
+      } : null,
+      fresh: activeCount === 0 || saved?.hash === hash,
       summarizing: summarizing.has(panel.id),
-      tidy: tidyView(panel.scopes),
+      tidy: tidy === null ? null : { ...tidy, items: project(tidy.items) },
       keys: Object.fromEntries(Object.entries(panel.scopes).map(([tag, scope]) => [tag, scopeKey(scope)])),
       places: [
         ...Object.values(state.bots).map(bot => ({ key: scopeKey(ownScope(bot.id)), kind: 'bot', name: bot.name })),
         ...Object.values(state.rooms).map(room => ({ key: scopeKey(groupScope(room.id)), kind: 'group', name: room.name })),
       ],
-      error: failed !== undefined && !summarizing.has(panel.id) ? failed.message : null,
+      error: failed !== undefined && !summarizing.has(panel.id) ? project(failed.message) : null,
     }
   }
 
@@ -1505,8 +3154,13 @@ export function install(rt) {
     if (panel.keeper === undefined) throw new Error('No Bot is left in this group chat')
     const text = String(body.text ?? '').trim().slice(0, ASK_TEXT_MAX)
     if (text === '') throw new Error('Type a question or a change first')
-    const numbered = await settled(() => Object.entries(panel.scopes).flatMap(([tag, scope]) => allEntries(loadScope(scope)).map(entry => ({ ...entry, scope: tag }))))
-    const answer = parseAsk(await botShot(panel.keeper, askSystem(panel.group), askRequest({ name: panel.name, group: panel.group, numbered, language: languageNow(), text }), panel.tag))
+    if (panel.group) await rt.loadSecrets?.()
+    if (panel.group && rt.groupVaultUnavailable?.()) throw Object.assign(new Error('Unlock the vault before asking about group memory.'), { code: REFUSED })
+    const budget = await panelBudget(panel.keeper)
+    const loadedScopes = await settled(async () => Promise.all(Object.entries(panel.scopes).map(async ([tag, scope]) => [tag, await loadScopeAsync(scope)])))
+    const { numbered, left } = boundedAskEntries(loadedScopes, text, budget)
+    const request = askRequest({ name: panel.name, group: panel.group, numbered, left, language: languageNow(), text })
+    const answer = parseAsk(await botShot(panel.keeper, askSystem(panel.group), projectMemory(panel.group ? panel.id : undefined, request), panel.tag))
     const meta = { source: 'memory panel', by: 'user', added: today() }
     const home = panel.group ? 'group' : 'own'
     const changes = []
@@ -1532,7 +3186,28 @@ export function install(rt) {
         changes.push({ op, scope: tag, text: next || target?.text || '', ok: false, error: failure.message })
       }
     }
-    return { reply: answer.reply, changes, view: await memoryView(panelBody(panel)) }
+    const mask = panel.group ? groupMemoryMask(panel.id) : undefined
+    const project = value => mask?.(value) ?? value
+    return {
+      reply: project(answer.reply),
+      changes: changes.map(change => ({
+        ...change, text: project(change.text),
+        ...(change.before === undefined ? {} : { before: project(change.before) }),
+        ...(change.error === undefined ? {} : { error: project(change.error) }),
+      })),
+      view: await memoryView(panelBody(panel)),
+    }
+  }
+
+  const selectPanelEntry = (scope, body) => scope.kind !== 'group' ? undefined : async files => {
+    await rt.loadSecrets?.()
+    const project = value => projectMemory(scope.roomId, value)
+    const entries = allEntries(files).filter(entry =>
+      project(entry.file.topic ?? null) === (body.topic ?? null) && project(entry.text) === body.text)
+    if (entries.length !== 1) throw noMatch(entries.length === 0
+      ? `No group memory entry matches "${body.text ?? ''}". Reload the memory and try again.`
+      : 'More than one group memory entry matches.')
+    return entries[0]
   }
 
   // One entry the user removes from the list.
@@ -1540,7 +3215,7 @@ export function install(rt) {
     const panel = panelOf(body)
     const scope = panel.scopes[body.scope] ?? panel.scopes[panel.group ? 'group' : 'own']
     const topic = body.topic === null || body.topic === undefined ? undefined : cleanTopic(body.topic)
-    await removeEntry({ scope, topic, match: String(body.text ?? ''), actor: USER, label: panelLabel(panel, scope) })
+    await removeEntry({ scope, topic, match: String(body.text ?? ''), actor: USER, label: panelLabel(panel, scope), select: selectPanelEntry(scope, body) })
     return await memoryView(panelBody(panel))
   }
 
@@ -1558,7 +3233,7 @@ export function install(rt) {
     const scope = panel.scopes[body.scope] ?? panel.scopes[panel.group ? 'group' : 'own']
     const text = userEntry(body.next)
     const meta = { source: 'memory panel', by: 'user', added: today() }
-    await replaceEntry({ scope, topic: userTopic(body.topic), match: String(body.text ?? ''), text, meta, actor: USER, label: panelLabel(panel, scope) })
+    await replaceEntry({ scope, topic: userTopic(body.topic), match: String(body.text ?? ''), text, meta, actor: USER, label: panelLabel(panel, scope), select: selectPanelEntry(scope, body) })
     return memoryView(panelBody(panel))
   }
   async function memoryAdd(body) {
@@ -1580,7 +3255,7 @@ export function install(rt) {
     await queued(async () => {
       await recoverPending()
       writable(scope, USER)
-      const files = loadScope(scope)
+      const files = await loadScopeAsync(scope)
       const old = findOne(files, topic, String(body.text ?? ''), label)
       const always = body.always === true
       if (always === (old.file.topic === undefined)) return
@@ -1590,7 +3265,7 @@ export function install(rt) {
       const steps = []
       let to = MAIN
       if (always) {
-        const emptied = remaining.every(item => item.trim() === '' || HEADING.test(item))
+        const emptied = isEmptyTopic(remaining)
         const mainBase = main.lines.length > 0 ? main.lines : parseMemory(EMPTY_MAIN).lines
         const put = insertEntry(emptied ? removeLink(mainBase, old.file.topic) : mainBase, line)
         const seen = files.map(file => (file === old.file ? { ...file, ...parseMemory(joinLines(remaining)), content: joinLines(remaining) } : file))
@@ -1622,11 +3297,13 @@ export function install(rt) {
       await queued(async () => {
         await recoverPending()
         writable(from, USER)
-        const files = loadScope(from)
-        const file = files.find(item => item.topic === (body.topic ?? undefined))
+        const files = await loadScopeAsync(from)
+        const wantedTopic = userTopic(body.topic)
+        const file = files.find(item => item.topic === wantedTopic)
         const entry = file?.entries.find(item => item.text === body.text)
         if (entry === undefined) throw noMatch('This entry changed or moved. Reload the memory and try again.')
         const old = { ...entry, file }
+        await checkGroupMemoryWrite(from, [old.file.lines[old.line]])
         await addEntryNow({ scope: to, topic: to.kind === 'team' ? TEAM_SHARED : undefined, text: old.text, meta: { ...old.meta, id: entryId(old) }, actor: USER, label: labelOf(to), moving: true })
         await removeEntryNow({ scope: from, files, old, actor: USER, label: panelLabel(panel, from) })
       })
@@ -1643,13 +3320,15 @@ export function install(rt) {
     await queued(async () => {
       await recoverPending()
       writable(scope, USER)
-      const old = findOne(loadScope(scope), topic, String(body.text ?? ''), label)
+      const files = await loadScopeAsync(scope)
+      const select = selectPanelEntry(scope, body)
+      const old = select === undefined ? findOne(files, topic, String(body.text ?? ''), label) : await select(files)
       const { pinned: _pinned, ...meta } = old.meta
       const line = formatEntry(old.text, { ...meta, id: entryId(old), ...(body.pin === true ? { pinned: 'user' } : {}) })
       const lines = [...old.file.lines]
       const before = lines[old.line]
       lines[old.line] = line
-      await publish({ op: 'replace', scope: scopeKey(scope), steps: [writeStep(old.file.path, joinLines(lines))], row: { op: 'replace', scope: scopeKey(scope), file: old.file.file, ...actorOf(USER), before, after: line } })
+      await publish({ op: 'replace', scope: scopeKey(scope), steps: [writeStep(old.file.path, joinLines(lines))], row: { op: 'replace', scope: scopeKey(scope), file: old.file.file, ...actorOf(USER), before, after: line }, pin: body.pin === true })
     })
     return await memoryView(panelBody(panel))
   }
@@ -1674,12 +3353,22 @@ export function install(rt) {
         : undefined)
 
   // The logs a panel's scopes write to: the shared log, plus a private Bot's own
-  // for its `bot:` scope. journalFor decides which, exactly as it does for writes.
-  const journalPathsOf = panel => [...new Set(Object.values(panel.scopes).map(scope => journalFor(scopeKey(scope), 'restore').path))]
+  // (or legacy per-Bot journal left from before toggling Private -> Public) read-only.
+  const journalPathsOfAsync = async (panel) => {
+    const paths = new Set()
+    for (const scope of Object.values(panel.scopes)) {
+      paths.add(journalFor(scopeKey(scope), 'restore').path)
+      if (scope.kind === 'bot') {
+        const ownLog = join(dirOf(scope), 'journal.jsonl')
+        if (await existsAsync(ownLog)) paths.add(ownLog)
+      }
+    }
+    return [...paths]
+  }
 
-  const journalRows = (path) => {
+  const journalRowsAsync = async (path) => {
     const rows = []
-    for (const line of readJournal(path).split('\n')) {
+    for (const line of (await readJournalAsync(path)).split('\n')) {
       try {
         const row = JSON.parse(line)
         if (row !== null && typeof row === 'object') rows.push(row)
@@ -1690,39 +3379,149 @@ export function install(rt) {
 
   // Every change the owner's scopes made, oldest first across the logs they
   // landed in. A row outside those scopes is not the owner's to see or undo.
-  function ownerRows(panel) {
+  async function ownerRowsAsync(panel) {
     const keys = new Set(Object.values(panel.scopes).map(scopeKey))
+    const paths = await journalPathsOfAsync(panel)
+    const lists = await Promise.all(paths.map(path => journalRowsAsync(path)))
     const rows = []
-    for (const path of journalPathsOf(panel)) {
-      for (const row of journalRows(path)) if (keys.has(row.scope)) rows.push(row)
+    for (const list of lists) {
+      for (const row of list) if (keys.has(row.scope)) rows.push(row)
     }
     return rows.sort((a, b) => String(a.time).localeCompare(String(b.time)))
   }
 
+  // Reads a change log backwards in bounded 64 KB byte chunks asynchronously so
+  // paging history never loads a large append-only journal synchronously into memory.
+  async function* reverseJournalChunksAsync(path, chunkBytes = JOURNAL_TAIL_BYTES) {
+    const fh = await openReadableFileAsync(path)
+    if (fh === undefined) return
+    try {
+      let pos = (await fh.stat()).size
+      let tail = Buffer.alloc(0)
+      while (pos > 0) {
+        const readSize = Math.min(chunkBytes, pos)
+        pos -= readSize
+        const buf = Buffer.alloc(readSize)
+        let at = 0
+        while (at < readSize) {
+          const { bytesRead } = await fh.read(buf, at, readSize - at, pos + at)
+          if (bytesRead === 0) break
+          at += bytesRead
+        }
+        const slice = buf.subarray(0, at)
+        const combined = tail.length > 0 ? Buffer.concat([slice, tail]) : slice
+        const rows = []
+        let end = combined.length
+        while (end > 0) {
+          const nl = combined.lastIndexOf(0x0a, end - 1)
+          if (nl === -1) break
+          const lineBuf = combined.subarray(nl + 1, end)
+          end = nl
+          if (lineBuf.length === 0) continue
+          try {
+            const row = JSON.parse(lineBuf.toString('utf8'))
+            if (row !== null && typeof row === 'object') rows.push(row)
+          } catch { /* half-written or foreign line */ }
+        }
+        tail = combined.subarray(0, end)
+        if (pos === 0 && tail.length > 0) {
+          try {
+            const row = JSON.parse(tail.toString('utf8'))
+            if (row !== null && typeof row === 'object') rows.push(row)
+          } catch { /* half-written or foreign line */ }
+          tail = Buffer.alloc(0)
+        }
+        if (rows.length > 0) yield rows
+      }
+    } catch (error) {
+      unreadable(path, error)
+    } finally {
+      await fh.close().catch(() => {})
+    }
+  }
+
   const HISTORY_PAGE = 50
+  const cmpTime = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
 
   async function memoryHistory(body) {
     const panel = panelOf(body)
-    const rows = await settled(() => ownerRows(panel))
-    const undone = new Set(rows.map(row => row.restored).filter(id => typeof id === 'string'))
-    const newest = rows.filter(row => row.op === 'add' || row.op === 'remove' || row.op === 'replace').reverse()
-    let slice = newest
-    if (body.before !== undefined && body.before !== null) {
-      const at = newest.findIndex(row => row.id === body.before)
-      slice = at === -1 ? [] : newest.slice(at + 1)
-    }
-    const page = slice.slice(0, HISTORY_PAGE)
+    if (panel.group) await rt.loadSecrets?.()
+    const project = value => projectMemory(panel.group ? panel.id : undefined, value)
+    const before = body.before !== undefined && body.before !== null ? body.before : undefined
+    const { page, hasMore, undone } = await settled(async () => {
+      const keys = new Set(Object.values(panel.scopes).map(scopeKey))
+      const seenUndone = new Set()
+      const collected = []
+      let order = 0
+      const streams = (await journalPathsOfAsync(panel)).map(path => ({ iter: reverseJournalChunksAsync(path), done: false, minTime: undefined }))
+      let dirty = false
+      const ensureSorted = () => {
+        if (!dirty) return
+        collected.sort((a, b) => cmpTime(String(b.row.time ?? ''), String(a.row.time ?? '')) || a.order - b.order)
+        dirty = false
+      }
+      const sliceAfterBefore = () => {
+        ensureSorted()
+        if (before === undefined) return collected
+        const at = collected.findIndex(item => item.row.id === before)
+        return at === -1 ? undefined : collected.slice(at + 1)
+      }
+      try {
+        for (;;) {
+          const active = streams.filter(stream => !stream.done)
+          if (active.length === 0) break
+          if (collected.length > HISTORY_PAGE) {
+            const slice = sliceAfterBefore()
+            if (slice !== undefined && slice.length > HISTORY_PAGE) {
+              const cutoff = String(slice[HISTORY_PAGE].row.time ?? '')
+              if (active.every(stream => stream.minTime !== undefined && stream.minTime < cutoff)) break
+            }
+          }
+          // Pull the next 64 KB chunk from whichever active log has the highest watermark.
+          const nextStream = active.reduce((best, stream) => (
+            best.minTime === undefined ? best
+              : stream.minTime === undefined ? stream
+                : cmpTime(stream.minTime, best.minTime) > 0 ? stream : best
+          ))
+          const step = await nextStream.iter.next()
+          if (step.done) {
+            nextStream.done = true
+            continue
+          }
+          let chunkMin = nextStream.minTime
+          for (const row of step.value) {
+            const time = String(row.time ?? '')
+            if (time !== '' && (chunkMin === undefined || time < chunkMin)) chunkMin = time
+            if (!keys.has(row.scope)) continue
+            if (typeof row.restored === 'string') seenUndone.add(row.restored)
+            if (row.op === 'add' || row.op === 'remove' || row.op === 'replace') {
+              collected.push({ row, order: order++ })
+              dirty = true
+            }
+          }
+          if (chunkMin !== undefined) nextStream.minTime = chunkMin
+        }
+      } finally {
+        await Promise.all(streams.map(stream => stream.iter.return?.()))
+      }
+      const slice = sliceAfterBefore() ?? []
+      return {
+        page: slice.slice(0, HISTORY_PAGE).map(item => item.row),
+        hasMore: slice.length > HISTORY_PAGE,
+        undone: seenUndone,
+      }
+    })
     return {
       rows: page.map(row => ({
         id: row.id,
         time: row.time,
         op: row.op,
         scope: row.scope === 'team' ? 'team' : typeof row.scope === 'string' && row.scope.startsWith('group:') ? 'group' : 'own',
-        text: splitMeta(String((row.op === 'remove' ? row.before : row.after) ?? '').replace(/^\s*[-*]\s+/, '')).text,
-        by: row.actor === 'user' ? 'user' : String(row.actorName ?? row.actor ?? ''),
+        text: project(splitMeta(String((row.op === 'remove' ? row.before : row.after) ?? '').replace(/^\s*[-*]\s+/, '')).text),
+        by: row.actor === 'user' ? 'user' : project(String(row.actorName ?? row.actor ?? '')),
         restored: undone.has(row.id),
       })),
-      more: slice.length > HISTORY_PAGE ? page.at(-1).id : null,
+      more: hasMore ? page.at(-1).id : null,
     }
   }
   // The entry lines a file still has exactly as a row recorded them; restoring on
@@ -1748,7 +3547,7 @@ export function install(rt) {
       await recoverPending()
       // Only a change the owner's own scopes made can be undone: the row comes
       // from the same logs memory-history reads.
-      const rows = ownerRows(panel)
+      const rows = await ownerRowsAsync(panel)
       const row = rows.find(record => record.id === id)
       if (row === undefined) throw new Error('That change is not in the change log of this memory.')
       if (rows.some(record => record.restored === id)) throw new Error('That change is already restored.')
@@ -1762,7 +3561,7 @@ export function install(rt) {
       }
       writable(scope, USER)
       const label = labelOf(scope)
-      const files = loadScope(scope)
+      const files = await loadScopeAsync(scope)
       const target = files.find(file => file.file === row.file)
       const base = { scope: scopeKey(scope), file: row.file, ...actorOf(USER), restored: row.id }
       const steps = []
@@ -1780,7 +3579,7 @@ export function install(rt) {
         // row's before: a value that became a saved secret since is not journaled.
         if (secretEntry(row.after)) throw new Error(`The entry the change added cannot be taken out: it looks like a key, token, password, or ID number, which memory never keeps.`)
         const lines = target.lines.filter((_line, index) => index !== found[0].line)
-        const empty = target.topic !== undefined && lines.every(item => item.trim() === '' || HEADING.test(item))
+        const empty = target.topic !== undefined && isEmptyTopic(lines)
         if (empty) {
           steps.push(removeStep(target.path))
           const main = files[0]
@@ -1813,7 +3612,7 @@ export function install(rt) {
           // loaded variant is the same file; a sensitive file system keeps them
           // apart and rebuilds. The journal names what is written, so a restore of
           // this row finds it again.
-          if (existsSync(join(dirOf(scope), row.file))) {
+          if (await existsAsync(join(dirOf(scope), row.file))) {
             file = files.find(item => item.file.toLowerCase() === row.file.toLowerCase())
             if (file === undefined) throw noMatch(`A file named ${row.file} is already in ${label}; the entry the change took out can be restored by hand.`)
           } else {
@@ -1825,13 +3624,8 @@ export function install(rt) {
             file = { topic, file: row.file, path: join(dirOf(scope), row.file), content: '', ...parseMemory(`# ${topic}\n`) }
           }
         }
-        const lines = file.lines.length > 0 ? file.lines : parseMemory(`# ${file.topic}\n`).lines
-        const put = insertEntry(lines, row.before)
-        const main = files[0]
-        const room = makeRoom(files, scope, file === main ? put : file.topic !== undefined && !main.links.includes(file.topic) ? addLink(main.lines, file.topic) : main.lines, file === main ? row.before : undefined)
-        if (file !== main) steps.push(writeStep(file.path, joinLines(put)))
-        if (file === main || room.lines !== main.lines) steps.push(writeStep(main.path, joinLines(room.lines)))
-        steps.push(...room.steps)
+        const { room, steps: insertSteps } = insertWithRoom(files, scope, file, row.before)
+        steps.push(...insertSteps)
         await publish({ op: 'add', scope: scopeKey(scope), steps, row: { op: 'add', ...base, file: file.file, after: row.before, ...movedRow(room) } })
         return
       }
@@ -1867,9 +3661,9 @@ export function install(rt) {
     return await memoryView(panelBody(panel))
   }
 
-  const { memoryReviews } = installReview(rt, { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, botShot, languageNow })
+  const { memoryReviews, memoryReviewChanged, forgetBotReview, forgetGroupReview } = installReview(rt, { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, loadScopeAsync, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, reviewShot, languageNow, taskOwnerOf, groupMemoryMask })
 
-  const { tidyView, undoTidy, tidyNow } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, publish, writeStep, removeStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince })
+  const { tidyViewAsync, undoTidy, tidyNow, tidyTick, forgetScope: forgetTidyScope } = installTidy(rt, { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, USER, changedSince, changedSinceAsync, noteWindow, windowUsable, groupMemoryMask, readdGuarded: readdGuardedAsync })
 
   async function memoryTidyUndo(body) {
     const panel = panelOf(body)
@@ -1880,27 +3674,51 @@ export function install(rt) {
   }
 
   async function memoryEndpoint(endpoint, body) {
-    if (endpoint === 'memory-view') return memoryView(body)
-    if (endpoint === 'memory-ask') return memoryAsk(body)
-    if (endpoint === 'memory-forget') return memoryForget(body)
-    if (endpoint === 'memory-pin') return memoryPin(body)
-    if (endpoint === 'memory-tidy-undo') return memoryTidyUndo(body)
-    if (endpoint === 'memory-layer') return memoryLayer(body)
-    if (endpoint === 'memory-move') return memoryMove(body)
-    if (endpoint === 'memory-history') return memoryHistory(body)
-    if (endpoint === 'memory-restore') return memoryRestore(body)
-    throw new Error(`Unknown endpoint ${endpoint}`)
+    return withMemoryProjection(body, async () => {
+      if (endpoint === 'memory-view') return memoryView(body)
+      if (endpoint === 'memory-ask') return memoryAsk(body)
+      if (endpoint === 'memory-forget') return memoryForget(body)
+      if (endpoint === 'memory-pin') return memoryPin(body)
+      if (endpoint === 'memory-tidy-undo') return memoryTidyUndo(body)
+      if (endpoint === 'memory-layer') return memoryLayer(body)
+      if (endpoint === 'memory-move') return memoryMove(body)
+      if (endpoint === 'memory-history') return memoryHistory(body)
+      if (endpoint === 'memory-restore') return memoryRestore(body)
+      throw new Error(`Unknown endpoint ${endpoint}`)
+    })
+  }
+
+  async function withMemoryProjection(body, run) {
+    const roomId = body.roomId == null ? undefined : String(body.roomId)
+    if (roomId === undefined || rt.roomOf(roomId) === undefined) return run()
+    try {
+      return await run()
+    } catch (error) {
+      await rt.loadSecrets?.()
+      const message = projectMemory(roomId, error?.message)
+      if (message === error?.message) throw error
+      throw Object.assign(new Error(message), { code: error.code })
+    }
   }
 
   Object.assign(rt, {
     memoryContextForTask: botId => settled(() => {
       const bot = rt.botOf(botId)
       if (!bot) throw new Error('Task owner is unavailable')
-      const section = memorySection(bot)
+      const section = ownMemoryBody(bot)
       if (section.failed) throw new Error('Bot memory could not be read for this task')
-      return section.text
+      return `${memoryRulesSection(bot)}\n\n${section.text}`
     }),
-    memoryEnabled: true, renewMemory, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryEdit, memoryAdd, memoryReviews,
-    memoryNews: () => Object.fromEntries(news), botShot, tidyMemoryNow: tidyNow,
+    memoryEnabled: true, renewMemory, freshMemoryView, archiveBotMemory, archiveGroupMemory, memoryEndpoint, memoryReviews,
+    memoryEdit: body => withMemoryProjection(body, () => memoryEdit(body)),
+    memoryAdd: body => withMemoryProjection(body, () => memoryAdd(body)),
+    hasGroupMemory: roomId => existsSync(dirOf(groupScope(roomId))) || existsSync(summaryPath(roomId)),
+    projectGroupMemoryMessage: (sessionId, message) => {
+      const roomId = roomIdOf(sessionId) ?? rt.roomOwners?.get(sessionId)
+      return roomId === undefined ? message : projectMemoryMessage(roomId, message)
+    },
+    memoryReviewEnabled: reviewOn, memoryReviewChanged,
+    memoryNews: () => Object.fromEntries([...news].map(([id, entry]) => [id, rt.roomOf(id) === undefined ? entry : { ...entry, text: projectMemory(id, entry.text) }])),
+    botShot, tidyMemoryNow: tidyNow, tidyMemoryTick: tidyTick, pruneMemorySnapshots: pruneSnapshotsAsync,
   })
 }

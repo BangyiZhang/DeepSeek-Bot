@@ -64,7 +64,7 @@ test('existing scheduled tasks and Pi tasks share UI without sharing task identi
     assert.equal(taskPageRoute('tasks', 'saved').section, 'saved')
     // Legacy schedule links still open the original Bot-specific create form.
     await render(React.createElement(TasksPage, { page: 'schedules', id: 'owner', roster, actions }))
-    assert.equal(window.document.querySelector('select').value, 'owner')
+    assert.equal(window.document.querySelector('.bt-task-bot').textContent, 'Chief')
     await click(byText('Cancel'))
     assert.ok(window.document.querySelector('[data-task-source="schedule"]'))
     assert.equal(window.document.querySelector('[data-task-source="schedule"]').dataset.taskId, 'schedule:owner:same-key')

@@ -16,6 +16,7 @@ import {
   detectImageMediaType, discardBody, FILE_LIMIT, IMAGE_LIMIT,
   isHttpUrl, mediaSignal, readCappedBytes,
 } from './media.js'
+import { retryDelay } from './retry.js'
 
 const QR_BASE = 'https://ilinkai.weixin.qq.com/'
 const CDN_BASE = 'https://novac2c.cdn.weixin.qq.com/c2c'
@@ -26,6 +27,7 @@ const CDN_HOSTS = new Set([
 const BOT_TYPE = '3'
 const TEXT_LIMIT = 1800
 const POLL_TIMEOUT_MS = 35_000
+const CONTEXT_TOKENS_MAX = 500
 const ILINK_APP_ID = 'bot'
 // The iLink client version, packed as 0x00MMNNPP: 2.4.6 is what the reference
 // client (dsh-im 5.10.0, the source of this port) identifies itself as.
@@ -37,11 +39,78 @@ const SESSION_EXPIRED = -14
 // last one repeats while the network stays down, like the poll's own retry.
 const START_RETRY_DELAYS_MS = [250, 1_000, 3_000]
 
+const isOfficialWeixinHost = hostname => /(^|\.)(wechat|weixin)\.qq\.com$/i.test(hostname)
+  || /(^|\.)wechat\.com$/i.test(hostname)
+
+const hasMatchingOrigin = (url, bases) => {
+  for (const raw of bases) {
+    try {
+      if (!raw) continue
+      const candidate = new URL(String(raw))
+      if ((candidate.protocol === 'http:' || candidate.protocol === 'https:')
+        && candidate.username === '' && candidate.password === ''
+        && candidate.origin === url.origin) {
+        return true
+      }
+    } catch {}
+  }
+  return false
+}
+
+// QR login receives a server-supplied `baseurl` that becomes both the API
+// target and a trusted media/upload origin. Never let a compromised or MITM
+// QR endpoint widen that trust boundary onto arbitrary, internal, or
+// downgraded origins: accept only official iLink HTTPS hosts on the default
+// port or an exact origin the user explicitly configured.
+const trustedIlinkBase = (raw, configuredBases = []) => {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed.includes('?') || trimmed.includes('#')) return undefined
+  let url
+  try {
+    url = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+  if (url.username !== '' || url.password !== '') return undefined
+  if (url.search !== '' || url.hash !== '') return undefined
+  const official = isOfficialWeixinHost(url.hostname)
+    && url.protocol === 'https:'
+    && (url.port === '' || url.port === '443')
+  return official || hasMatchingOrigin(url, configuredBases) ? trimmed : undefined
+}
+
+// One trust rule covers every URL the server tells this client to talk to —
+// the upload target in sendImage and the inbound media downloads alike. A
+// configured self-hosted relay or CDN origin is trusted by exact ORIGIN match
+// (scheme + host + port together: a scanned or configured https relay must
+// never satisfy an http media URL, because URL.host strips default ports and
+// a bare host match would silently downgrade https://host to plaintext
+// http://host:80), while production media must come from a known Tencent host
+// over https on the default port. Userinfo never passes either way. Anything
+// else — a bare IP, an internal or metadata endpoint, another scheme or host
+// entirely — is refused, so a malicious or compromised relay cannot turn
+// inbound media fetches into SSRF against the user's network.
+const trustedMediaUrl = (url, customBases) => {
+  // The scheme gate comes before every origin comparison: URL.origin of a
+  // blob:https://host/... URL is the inner https origin, so without it a blob
+  // (or any other scheme nesting an https inner URL) would inherit the trust
+  // of a configured https relay origin it merely embeds.
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+  const allowedCustomOrigin = hasMatchingOrigin(url, customBases)
+  const trustedProdHost = (CDN_HOSTS.has(url.hostname) || isOfficialWeixinHost(url.hostname))
+    && url.protocol === 'https:'
+    && (url.port === '' || url.port === '443')
+  return url.username === '' && url.password === ''
+    && (allowedCustomOrigin || trustedProdHost)
+}
+
 // iLink answers with the bare host (no trailing slash), and the request URL is
 // built by appending a path: normalize to exactly one slash either way.
 const withSlash = value => `${String(value).replace(/\/+$/, '')}/`
-const qrBase = env => withSlash(env.config?.qr ?? env.config?.api ?? QR_BASE)
-const base = (env, fields) => withSlash(fields.baseUrl || env.config?.api || QR_BASE)
+const qrBase = env => withSlash(env.config?.qr ?? env.config?.api ?? env.config?.baseUrl ?? QR_BASE)
+const base = (env, fields) => withSlash(fields.baseUrl || env.config?.api || env.config?.baseUrl || QR_BASE)
 const baseInfo = () => ({ channel_version: 'ds-bot' })
 // iLink identifies the calling client by these two headers on every request.
 const clientHeaders = () => ({
@@ -77,6 +146,7 @@ export default {
       method: 'POST',
       headers: { ...clientHeaders(), 'content-type': 'application/json' },
       body: JSON.stringify({ local_token_list: [] }),
+      redirect: 'error',
     })
     const body = await response.json().catch(() => ({}))
     if (body.qrcode === undefined) throw fail(body.errmsg ?? 'WeChat did not return a code', { permanent: false })
@@ -93,18 +163,32 @@ export default {
     if (held.expiresAt < Date.now()) { logins.delete(String(loginId)); return { status: 'expired' } }
     const response = await env.fetch(`${qrBase(env)}ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(held.qrcode)}`, {
       headers: clientHeaders(),
+      redirect: 'error',
       signal: AbortSignal.timeout?.(POLL_TIMEOUT_MS) ?? undefined,
     }).catch(() => undefined)
     const body = await response?.json().catch(() => ({})) ?? {}
+    // Re-check that this loginId was not invalidated or consumed by another
+    // concurrent poll while our status request was in flight.
+    if (logins.get(String(loginId)) !== held) return { status: 'expired' }
     const status = String(body.status ?? 'wait')
     if (status === 'expired' || status === 'invalid') { logins.delete(String(loginId)); return { status: 'expired' } }
     if (status === 'scaned' || status === 'scaned_but_redirect' || status === 'binded_redirect') return { status: 'scanned' }
     if (status !== 'confirmed') return { status: 'waiting' }
     logins.delete(String(loginId))
+    const configuredBases = [env.config?.qr, env.config?.api, env.config?.baseUrl]
+    let baseUrl = String(env.config?.api ?? env.config?.qr ?? env.config?.baseUrl ?? QR_BASE)
+    if (body.baseurl !== undefined && body.baseurl !== null && String(body.baseurl).trim() !== '') {
+      const accepted = trustedIlinkBase(typeof body.baseurl === 'string' ? body.baseurl : '', configuredBases)
+      if (accepted === undefined) {
+        env.log?.warn?.('ds-bot im: weixin QR login returned untrusted baseurl %s, rejected', String(body.baseurl))
+        throw fail('WeChat returned an untrusted server address', { permanent: true })
+      }
+      baseUrl = accepted
+    }
     return {
       status: 'done',
       connection: {
-        settings: { baseUrl: String(body.baseurl ?? QR_BASE) },
+        settings: { baseUrl },
         secrets: { token: String(body.bot_token ?? '') },
         account: { id: String(body.ilink_bot_id ?? ''), name: 'WeChat' },
       },
@@ -136,16 +220,28 @@ export default {
     const call = (endpoint, body, timeoutMs, options) =>
       request(env, base(env, fields), fields.token, endpoint, body, timeoutMs, { ...options, signal: stopping.signal })
 
+    // Media URLs may legitimately point at this connection's own relay (the
+    // scanned or manually configured base), even when no global config.api/cdn
+    // override exists: trust it by exact host next to those overrides.
+    const mediaTrustBases = [env.config?.cdn, env.config?.api, env.config?.baseUrl, fields.baseUrl]
     const runtime = () => env.runtime.get()
     const setRuntime = patch => env.runtime.set(patch)
     const contextTokens = () => runtime().contextTokens ?? {}
     const remember = (userId, token) => {
       if (token === undefined || token === '') return
-      const next = { ...contextTokens(), [userId]: token }
+      const next = {}
+      for (const [key, value] of Object.entries(contextTokens())) {
+        if (key !== userId) next[key] = value
+      }
+      next[userId] = token
+      const keys = Object.keys(next)
+      if (keys.length > CONTEXT_TOKENS_MAX) {
+        for (const oldKey of keys.slice(0, keys.length - CONTEXT_TOKENS_MAX)) delete next[oldKey]
+      }
       setRuntime({ contextTokens: next })
     }
 
-    const deliver = async (msg) => {
+    const deliver = async (msg, msgIndex = 0, pollCursor = '') => {
       const userId = String(msg.from_user_id ?? '')
       if (userId === '') return
       remember(userId, msg.context_token)
@@ -157,7 +253,7 @@ export default {
         // Voice items carry their transcript in voice_item.text.
         else if (item.type === 3 && item.voice_item?.text !== undefined) texts.push(String(item.voice_item.text))
         else if (item.type === 2 && item.image_item?.media !== undefined) {
-          const bytes = await downloadMedia(item.image_item.media, item.image_item.aeskey, IMAGE_LIMIT, env, stopping.signal).catch((error) => {
+          const bytes = await downloadMedia(item.image_item.media, item.image_item.aeskey, IMAGE_LIMIT, env, stopping.signal, mediaTrustBases).catch((error) => {
             if (!stopping.signal.aborted) env.log?.warn?.('ds-bot im: weixin image download failed: %s', error?.message ?? error)
             return undefined
           })
@@ -172,7 +268,7 @@ export default {
           const name = String(item.file_item.file_name ?? 'file')
           const bytes = item.file_item.media === undefined
             ? undefined
-            : await downloadMedia(item.file_item.media, item.file_item.aeskey, FILE_LIMIT, env, stopping.signal).catch((error) => {
+            : await downloadMedia(item.file_item.media, item.file_item.aeskey, FILE_LIMIT, env, stopping.signal, mediaTrustBases).catch((error) => {
               if (!stopping.signal.aborted) env.log?.warn?.('ds-bot im: weixin file download failed: %s', error?.message ?? error)
               return undefined
             })
@@ -180,11 +276,24 @@ export default {
           if (bytes !== undefined && bytes.length > 0) files.push({ name, data: bytes })
         }
       }
+      const explicitId = [msg.client_id, msg.message_id, msg.msg_id, msg.msgid, msg.seq]
+        .find(value => (typeof value === 'string' && value.trim() !== '') || (typeof value === 'number' && Number.isFinite(value)))
+      const joinedText = texts.join('\n').trim()
+      const rawItems = (msg.item_list ?? []).map(item => [
+        item?.type ?? 0,
+        item?.text_item?.text ?? item?.voice_item?.text ?? '',
+        item?.image_item?.media?.encrypt_query_param ?? item?.image_item?.media?.file_id ?? item?.image_item?.aeskey ?? '',
+        item?.file_item?.file_name ?? '',
+        item?.file_item?.media?.encrypt_query_param ?? item?.file_item?.media?.file_id ?? item?.file_item?.aeskey ?? '',
+      ])
+      const messageId = explicitId !== undefined
+        ? String(explicitId)
+        : `wx:${createHash('sha256').update(JSON.stringify([userId, pollCursor, msgIndex, msg.create_time ?? msg.timestamp ?? '', joinedText, rawItems])).digest('hex').slice(0, 24)}`
       await handlers.onMessage({
         chat: { key: userId, kind: 'direct', title: '' },
         sender: { id: userId, name: userId },
-        text: texts.join('\n').trim(), images, files,
-        mentioned: false, messageId: String(msg.client_id ?? msg.message_id ?? ''),
+        text: joinedText, images, files,
+        mentioned: false, messageId,
         quote: quotedOf(msg),
       })
     }
@@ -193,18 +302,69 @@ export default {
       if (running || stopped) return
       running = true
       const gen = generation
+      // Coalesce consecutive identical transient poll errors so offline / flaky
+      // networks do not flood the log while still surfacing the first error,
+      // periodic summaries, error changes, and recovery.
+      const ERROR_SUMMARY_MS = 5 * 60_000
+      const ERROR_SUMMARY_EVERY = 60
+      const customRetryMs = Number.isFinite(env.config?.pollRetryMs) && env.config.pollRetryMs >= 0 ? env.config.pollRetryMs : undefined
+      let pollAttempt = 0
+      const nextRetryWait = () => (customRetryMs !== undefined ? customRetryMs : retryDelay(pollAttempt++))
+      let lastErrKey = ''
+      let errCount = 0
+      let lastLogAt = 0
+      const warnTransient = (key, message) => {
+        const now = Date.now()
+        if (key !== lastErrKey) {
+          if (errCount > 1) {
+            env.log?.warn?.('ds-bot im: weixin poll previous error repeated %d times (%s)', errCount, lastErrKey)
+          }
+          lastErrKey = key
+          errCount = 1
+          lastLogAt = now
+          env.log?.warn?.('%s', message)
+          return
+        }
+        errCount += 1
+        if (errCount % ERROR_SUMMARY_EVERY === 0 || now - lastLogAt >= ERROR_SUMMARY_MS) {
+          lastLogAt = now
+          env.log?.warn?.('%s (repeated %d times)', message, errCount)
+        }
+      }
+      const clearTransient = () => {
+        if (errCount > 1) {
+          env.log?.warn?.('ds-bot im: weixin poll recovered after %d consecutive failures (%s)', errCount, lastErrKey)
+        }
+        lastErrKey = ''
+        errCount = 0
+        lastLogAt = 0
+      }
       try {
         while (!stopped && generation === gen) {
           let answer
+          const startedAt = Date.now()
           try {
             answer = await call('getupdates', { get_updates_buf: runtime().cursor ?? '' }, POLL_TIMEOUT_MS + 15_000, { requireJson: true })
           } catch (error) {
             if (stopped || generation !== gen) return
-            if (error?.timeout) { continue }
-            env.log?.warn?.('ds-bot im: weixin poll failed: %s', error?.message ?? error)
+            // Only treat a timeout as a normal idle long-poll re-poll after an actual
+            // long-poll wait; fast aborts/timeouts must back off instead of spinning.
+            if (error?.timeout === true && Date.now() - startedAt >= POLL_TIMEOUT_MS / 2) {
+              pollAttempt = 0
+              continue
+            }
+            const msg = String(error?.message ?? error)
+            if (error.permanent) {
+              env.log?.warn?.('ds-bot im: weixin poll failed: %s', msg)
+            } else {
+              warnTransient(`poll:${msg}`, `ds-bot im: weixin poll failed: ${msg}`)
+            }
             handlers.onStatus({ state: error.permanent ? 'error' : 'connecting', ...(error.permanent ? { error: error.message } : {}) })
             if (error.permanent) return
-            await sleep(3000)
+            const wait = Number.isFinite(error.retryAfter) && error.retryAfter > 0
+              ? error.retryAfter * 1000
+              : nextRetryWait()
+            await sleep(wait, stopping.signal)
             continue
           }
           const code = answer.ret ?? answer.errcode
@@ -216,28 +376,34 @@ export default {
           }
           if (answer.ret !== undefined) {
             if (Number(answer.ret) !== 0) {
-              env.log?.warn?.('ds-bot im: weixin getupdates answered %s', answer.ret)
               if (Number(answer.ret) === 401 || Number(answer.ret) === 403) {
+                env.log?.warn?.('ds-bot im: weixin getupdates answered %s', answer.ret)
                 handlers.onStatus({ state: 'error', error: `WeChat answered ${answer.ret}` })
                 return
               }
-              await sleep(3000)
+              warnTransient(`ret:${answer.ret}`, `ds-bot im: weixin getupdates answered ${answer.ret}`)
+              await sleep(nextRetryWait(), stopping.signal)
               continue
             }
           } else if (!isUpdatesAnswer(answer)) {
-            env.log?.warn?.('ds-bot im: weixin getupdates answered an unreadable response')
+            warnTransient('unreadable', 'ds-bot im: weixin getupdates answered an unreadable response')
             handlers.onStatus({ state: 'connecting' })
-            await sleep(3000)
+            await sleep(nextRetryWait(), stopping.signal)
             continue
           }
+          pollAttempt = 0
+          clearTransient()
           handlers.onStatus({ state: 'ready' })
-          for (const msg of answer.msgs ?? []) {
+          const pollCursor = runtime().cursor ?? ''
+          const msgs = answer.msgs ?? []
+          for (let msgIndex = 0; msgIndex < msgs.length; msgIndex += 1) {
             if (stopped || generation !== gen) return
-            await deliver(msg).catch(error => env.log?.warn?.('ds-bot im: weixin message failed: %s', error?.message ?? error))
+            await deliver(msgs[msgIndex], msgIndex, pollCursor).catch(error => env.log?.warn?.('ds-bot im: weixin message failed: %s', error?.message ?? error))
           }
           if (stopped || generation !== gen) return
-          if (answer.get_updates_buf !== undefined && answer.get_updates_buf !== runtime().cursor) {
-            setRuntime({ cursor: String(answer.get_updates_buf) })
+          const nextCursor = [answer.get_updates_buf, answer.sync_buf].find(value => typeof value === 'string' && value.trim() !== '')
+          if (nextCursor !== undefined && nextCursor !== runtime().cursor) {
+            setRuntime({ cursor: nextCursor })
           }
         }
       } finally {
@@ -252,10 +418,9 @@ export default {
     // the failure is on screen until a start succeeds.
     const startSession = async () => {
       const configuredDelays = env.config?.startRetryDelaysMs
-      const delays = Array.isArray(configuredDelays) && configuredDelays.length > 0
+      const hasCustomDelays = Array.isArray(configuredDelays) && configuredDelays.length > 0
         && configuredDelays.every(ms => Number.isFinite(ms) && ms >= 0)
-        ? configuredDelays
-        : START_RETRY_DELAYS_MS
+      const delays = hasCustomDelays ? configuredDelays : START_RETRY_DELAYS_MS
       let shown = false
       for (let attempt = 0; ; attempt += 1) {
         if (stopped) return
@@ -278,7 +443,7 @@ export default {
           } else if (wait !== undefined) {
             env.log?.warn?.('ds-bot im: weixin session start failed, retrying: %s', reason)
           }
-          await sleep(wait ?? delays.at(-1))
+          await sleep(wait ?? (hasCustomDelays ? delays.at(-1) : retryDelay(attempt)), stopping.signal)
         }
       }
       if (!stopped) void poll()
@@ -361,20 +526,10 @@ export default {
           if (error?.permanent === true) throw error
           throw fail('WeChat returned an invalid upload address', { permanent: true })
         }
-        const allowedCustomHost = (() => {
-          for (const raw of [env.config?.cdn, env.config?.api]) {
-            try { if (raw && new URL(String(raw)).host === url.host) return true } catch {}
-          }
-          return false
-        })()
-        const trustedProdHost = (CDN_HOSTS.has(url.hostname)
-          || /(^|\.)(wechat|weixin)\.qq\.com$/i.test(url.hostname)
-          || /(^|\.)wechat\.com$/i.test(url.hostname))
-          && url.protocol === 'https:'
-          && (url.port === '' || url.port === '443')
-        const allowed = url.username === '' && url.password === ''
-          && ((allowedCustomHost && (url.protocol === 'http:' || url.protocol === 'https:')) || trustedProdHost)
-        if (!allowed) {
+        // Uploads may legitimately land on this connection's own relay (the
+        // scanned or manually configured base), so they share the same trust
+        // bases as inbound media — exact origins only, never a host-only match.
+        if (!trustedMediaUrl(url, mediaTrustBases)) {
           throw fail(`Untrusted upload address (${url.hostname})`, { permanent: true })
         }
         const cipher = createCipheriv('aes-128-ecb', aesKey, null)
@@ -386,14 +541,22 @@ export default {
           redirect: 'error',
           signal: AbortSignal.any([stopping.signal, AbortSignal.timeout(30_000)]),
         })
-        if (!response.ok) {
-          const error = fail(`WeChat image upload failed (HTTP ${response.status})`)
-          error.status = response.status
-          if (response.status === 429) error.retryAfter = Number(response.headers.get('retry-after'))
-          error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
-          throw error
+        let downloadParam
+        try {
+          if (!response.ok) {
+            const error = fail(`WeChat image upload failed (HTTP ${response.status})`)
+            error.status = response.status
+            if (response.status === 429) {
+              const retryAfter = parseRetryAfter(response.headers)
+              if (retryAfter !== undefined) error.retryAfter = retryAfter
+            }
+            error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
+            throw error
+          }
+          downloadParam = response.headers.get('x-encrypted-param')
+        } finally {
+          await discardBody(response)
         }
-        const downloadParam = response.headers.get('x-encrypted-param')
         if (!downloadParam) throw fail('WeChat upload returned no download parameter', { permanent: true })
         const clientId = `ds-bot-${randomBytes(8).toString('hex')}`
         const contextToken = contextTokens()[chat.key]
@@ -442,7 +605,26 @@ export default {
   },
 }
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const parseRetryAfter = (headers) => {
+  const raw = headers?.get?.('retry-after')?.trim()
+  if (!raw) return undefined
+  const seconds = Number(raw)
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined
+}
+
+const sleep = (ms, signal) => new Promise((resolve) => {
+  if (signal?.aborted) { resolve(); return }
+  const onAbort = () => {
+    clearTimeout(timer)
+    resolve()
+  }
+  const timer = setTimeout(() => {
+    signal?.removeEventListener?.('abort', onAbort)
+    resolve()
+  }, ms)
+  timer.unref?.()
+  signal?.addEventListener?.('abort', onAbort, { once: true })
+})
 
 // Text chunks: paragraphs/lines first, a hard cut at the limit otherwise.
 const chunk = (text, limit) => {
@@ -457,6 +639,12 @@ const chunk = (text, limit) => {
       const space = rest.lastIndexOf(' ', at)
       if (space > limit / 2) at = space
     }
+    // The limit and the cut are both UTF-16 offsets, so the cut can land between the two
+    // halves of an astral character. WeChat then receives a lone surrogate and draws a
+    // replacement character for each half; stepping back one unit keeps the pair whole in
+    // the next chunk, the same way `chunkMarkdown` does it for the other platforms.
+    const before = rest.charCodeAt(at - 1)
+    if (at > 1 && before >= 0xd800 && before <= 0xdbff) at -= 1
     chunks.push(rest.slice(0, at))
     rest = rest.slice(at).replace(/^\s+/, '')
   }
@@ -538,6 +726,11 @@ async function request(env, baseUrl, token, endpoint, body, timeoutMs = POLL_TIM
         ...(token ? { authorization: `Bearer ${token}`, AuthorizationType: 'ilink_bot_token' } : {}),
       },
       body: JSON.stringify({ ...body, base_info: baseInfo() }),
+      // A compromised or malicious relay must never bounce host requests — the
+      // long poll and getuploadurl alike — onto an internal or metadata address
+      // with a redirect. Redirects are refused outright, exactly like the media
+      // download and upload POST paths already do.
+      redirect: 'error',
       signal: aborted,
     })
   } catch (error) {
@@ -559,7 +752,10 @@ async function request(env, baseUrl, token, endpoint, body, timeoutMs = POLL_TIM
   let parsed
   try { parsed = text === '' ? {} : JSON.parse(text) } catch { parsed = undefined }
   const json = parsed !== null && typeof parsed === 'object' ? parsed : undefined
-  if (response.status === 429 || json?.ret === 429) throw fail('WeChat rate limited the request', { retryAfter: Number(response.headers.get('retry-after')) })
+  if (response.status === 429 || json?.ret === 429) {
+    const retryAfter = parseRetryAfter(response.headers)
+    throw fail('WeChat rate limited the request', retryAfter !== undefined ? { retryAfter } : {})
+  }
   if (response.status === 401 || response.status === 403) throw fail('WeChat refused the token', { permanent: true })
   if (!response.ok) throw fail(`WeChat answered ${response.status}`)
   // A caller that reads fields from the answer (getupdates) needs a real JSON
@@ -599,13 +795,25 @@ function parseWeixinAesKeys(rawKey, fallbackHex) {
 
 const cdnBase = env => String(env.config?.cdn ?? CDN_BASE).replace(/\/+$/, '')
 
-async function downloadMedia(media, fallbackHex, limit, env, signal) {
+// Inbound media carries server-supplied URLs, so the download is an outbound
+// request the relay can aim anywhere. Before fetching, the URL must pass the
+// same host trust rule as the upload target — a known Tencent CDN host or an
+// explicitly configured relay/CDN origin — with no userinfo, and redirects
+// are refused outright so a trusted host cannot bounce the fetch onto an
+// internal or metadata endpoint. `trustBases` adds the connection's own
+// scanned base URL so self-hosted relays keep working without `config.api`.
+async function downloadMedia(media, fallbackHex, limit, env, signal, trustBases) {
   let url = String(media.full_url ?? media.url ?? '').trim()
   const encryptedCdn = url === '' && Boolean(media.encrypt_query_param)
   if (encryptedCdn) {
     url = `${cdnBase(env)}/download?encrypted_query_param=${encodeURIComponent(String(media.encrypt_query_param))}`
   }
   if (!isHttpUrl(url)) return undefined
+  const parsed = new URL(url)
+  if (!trustedMediaUrl(parsed, trustBases ?? [env.config?.cdn, env.config?.api])) {
+    env.log?.warn?.('ds-bot im: weixin media from untrusted host %s, skipped', parsed.hostname)
+    return undefined
+  }
   const keySpecified = (typeof media.aes_key === 'string' && media.aes_key.trim() !== '')
     || (typeof fallbackHex === 'string' && fallbackHex.trim() !== '')
   const keys = parseWeixinAesKeys(media.aes_key, fallbackHex)
@@ -613,7 +821,7 @@ async function downloadMedia(media, fallbackHex, limit, env, signal) {
     env.log?.warn?.('ds-bot im: weixin media missing valid AES key, skipped')
     return undefined
   }
-  const response = await env.fetch(url, { signal: mediaSignal(signal) })
+  const response = await env.fetch(parsed, { redirect: 'error', signal: mediaSignal(signal) })
   if (!response.ok) {
     await discardBody(response)
     env.log?.warn?.('ds-bot im: weixin media download answered %s', response.status)

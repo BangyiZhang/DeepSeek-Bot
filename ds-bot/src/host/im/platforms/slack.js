@@ -5,15 +5,100 @@
 // trigger. Buttons are Block Kit actions; block_actions come back as
 // interactive envelopes. Wire details ported from dsh-im (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
+import {
+  discardBody, fetchTimeoutOf, fetchWithDeadline, FILE_LIMIT, IMAGE_LIMIT,
+  mediaSignal, readCappedBytes, readJson,
+} from './media.js'
+import { retryDelay } from './retry.js'
+
+// Loaded on first socket so plugin startup skips `ws` when Slack is unused.
+// The production socket has to be `ws`, not Node's built-in WebSocket: the
+// built-in only has close(), which waits for the peer's close handshake, and a
+// gateway that accepts the upgrade, never speaks and blackholes close frames
+// leaves its TCP socket open on every reconnect forever. `ws` speaks the same
+// standard interface (constructor, addEventListener, readyState, send, close)
+// and adds terminate(), which destroys the transport at once.
+let wsModule
+const loadWs = () => (wsModule ??= import('ws').then(mod => mod.default))
+// A test's own WebSocket class wins. Anything else — undefined, or Node's
+// built-in passed straight through by the host — is replaced by `ws`.
+const socketClass = (env) => env.WebSocket !== undefined && env.WebSocket !== null && env.WebSocket !== globalThis.WebSocket
+  ? Promise.resolve(env.WebSocket)
+  : loadWs()
+// Dropping a socket for good: terminate() when the implementation has it, so
+// the TCP transport dies even when the peer ignores close frames; close()
+// otherwise, which is all a standard socket (or a fake one in a test) can do.
+const teardown = (socket, code, reason) => {
+  if (typeof socket?.terminate === 'function') socket.terminate()
+  else socket?.close(code, reason)
+}
 
 const API = 'https://slack.com/api/'
 const TEXT_LIMIT = 4000
+// How long a fresh socket gets to deliver the Socket Mode `hello` envelope.
+// Without this deadline a server that accepts the connection but never speaks
+// held the adapter open forever: no close event, no reconnect, no status.
+const SOCKET_TIMEOUT = 30_000
+// A section block's `text` is capped at 3000 characters. Slack rejects the whole
+// message with invalid_blocks when one is longer, so the blocks have to be split
+// by that limit even though the message-level `text` field allows more.
+const SECTION_LIMIT = 3000
+const FENCE = '```'
+
+// Retried multi-chunk sends must not repeat chunks already posted: the core
+// retries the same message object, so delivered chunks are tracked here and
+// retries resume at the first chunk that did not complete.
+const delivered = new WeakMap()
 
 const apiBase = env => `${String(env.config?.api ?? API).replace(/\/+$/, '')}/`
 
-const fail = (reason) => {
-  const error = new Error(`Slack answered ${String(reason).replaceAll('_', ' ')}`)
-  error.permanent = !['rate_limited', 'fatal_error', 'internal_error'].includes(String(reason))
+const parseRetryAfter = (headers) => {
+  const raw = headers?.get?.('retry-after')?.trim()
+  if (!raw) return undefined
+  const seconds = Number(raw)
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined
+}
+
+// Slack reports most logical errors as HTTP 200 with `ok: false` and an error
+// string, while outages and edge proxies surface as bare HTTP statuses with HTML
+// or empty bodies. Both carry the verdict on retryability: the transient statuses
+// (5xx, 429, 408) and Slack's transient error strings mean try again, and so does
+// a bare malformed body — a genuine `invalid_auth` or `channel_not_found` is what
+// is permanent. The earlier shape classified by the error string alone, so a
+// `HTTP 502` fallback was marked permanent: Socket Mode never reconnected again
+// and the send queue dropped every retry. A transient verdict from either side
+// wins over a permanent one, because a wrongly permanent error silently drops
+// messages (or the whole socket) while a wrongly retryable one only burns a few
+// bounded attempts before the send is parked.
+const TRANSIENT_CODES = new Set([
+  // `ratelimited` (no underscore) is what Slack really sends; `rate_limited`
+  // is kept for the fixtures and proxies that spell it with one.
+  'ratelimited', 'rate_limited', 'fatal_error', 'internal_error',
+  'service_unavailable', 'request_timeout',
+])
+
+const fail = (reason, status, headers) => {
+  const code = String(reason ?? '')
+  const bare = /^HTTP (\d+)$/.exec(code)
+  const http = Number.isFinite(status) ? status : (bare === null ? undefined : Number(bare[1]))
+  const transient = TRANSIENT_CODES.has(code) || (http !== undefined && (http >= 500 || http === 429 || http === 408))
+  const permanent = !transient && (
+    (http !== undefined && http >= 400 && http < 500)
+    || (bare === null && code !== '')
+  )
+  const error = new Error(`Slack answered ${code.replaceAll('_', ' ')}`)
+  error.permanent = permanent
+  // `failClass` in im/index.js reads any 4xx status except 429 as permanent on
+  // its own, no matter what `permanent` says, so a retryable 408 must not carry
+  // it. Every other status agrees with `permanent` and stays for logging.
+  if (http !== undefined && http !== 408) error.status = http
+  // The Retry-After hint only means something when the failure is retried; on a
+  // permanent error it would make the socket reconnect loop retry what it just
+  // gave up on.
+  if (!permanent) {
+    const retryAfter = parseRetryAfter(headers)
+    if (retryAfter !== undefined) error.retryAfter = retryAfter
+  }
   return error
 }
 
@@ -41,22 +126,32 @@ export default {
     const appToken = String(fields.appToken ?? '').trim()
     const botToken = String(fields.botToken ?? '').trim()
     let stopped = false
+    const stopping = new AbortController()
     let socket
     let generation = 0
     let reconnectTimer
+    let helloTimer
+    let reconnectAttempt = 0
     let selfId = ''
 
-    const api = (method, params) => call(env, { botToken }, method, params)
-    const openUrl = async () => {
-      const response = await env.fetch(`${apiBase(env)}apps.connections.open`, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${appToken}` },
-      })
-      const body = await response.json().catch(() => ({}))
-      if (response.status === 429) throw Object.assign(new Error('Slack rate limited the connection'), { retryAfter: Number(response.headers.get('retry-after')) })
-      if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`)
+    // A send invoked after stop() must not touch the wire and carries `stopped`
+    // so the core drops it. An in-flight send interrupted by stop() (e.g. while
+    // saving settings or reading a stalled 503 body) rejects retryably WITHOUT
+    // `stopped: true`, matching WeCom and QQ so im/index.js preserves it for the
+    // restarted connection instead of dropping the reply.
+    const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
+    const interruptedByStopError = () => new Error('Slack connection stopped before delivery')
+    const api = (method, params) => call(env, { botToken }, method, params, stopping.signal)
+    const openUrl = async () => fetchWithDeadline(env.fetch, `${apiBase(env)}apps.connections.open`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}` },
+      signal: stopping.signal,
+    }, async (response, signal) => {
+      const { value } = await readJson(response, { allowInvalid: true, signal })
+      const body = value && typeof value === 'object' ? value : {}
+      if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
       return body.url
-    }
+    }, fetchTimeoutOf(env))
 
     const onEvent = async (event) => {
       // Bots and message subtypes (joins, edits) are not user messages.
@@ -67,12 +162,15 @@ export default {
       const images = []
       const files = []
       for (const file of event.files ?? []) {
+        if (stopped) return
         const mediaType = String(file.mimetype ?? '')
-        const bytes = await download(file.url_private, botToken, env).catch(() => undefined)
-        if (bytes === undefined) continue
-        if (mediaType.startsWith('image/')) images.push({ mediaType, data: Buffer.from(bytes).toString('base64') })
+        const asImage = mediaType.startsWith('image/')
+        const bytes = await download(file.url_private, botToken, env, asImage ? IMAGE_LIMIT : FILE_LIMIT, stopping.signal).catch(() => undefined)
+        if (bytes === undefined || bytes.length === 0) continue
+        if (asImage) images.push({ mediaType, data: Buffer.from(bytes).toString('base64') })
         else files.push({ name: String(file.name ?? 'file'), data: bytes })
       }
+      if (stopped) return
       const text = String(event.text ?? '').replaceAll(`<@${selfId}>`, '').trim()
       await handlers.onMessage({
         chat: { key: String(event.channel ?? ''), kind: direct ? 'direct' : 'group', title: '' },
@@ -94,48 +192,116 @@ export default {
       })
     }
 
+    // One reconnect wait, shared by every failure path: the close handler, an
+    // apps.connections.open answer that can be retried, and a WebSocket
+    // constructor that throws. `retryAfter` is the server's own hint in seconds;
+    // everything else backs off. The generation check keeps a stale timer from
+    // opening a second socket next to a live one.
+    const scheduleReconnect = (gen, error) => {
+      clearTimeout(reconnectTimer)
+      const asked = Number(error?.retryAfter)
+      const wait = Number.isFinite(asked) && asked > 0
+        ? asked * 1000
+        : retryDelay(reconnectAttempt++)
+      reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) void open() }, wait)
+      reconnectTimer.unref?.()
+    }
+
+    // A socket that never delivers its `hello` is torn down like a dropped one:
+    // close it (a half-open socket may never answer with a close event, so the
+    // generation moves on here rather than waiting for one) and schedule the
+    // reconnect directly, the same shape retry() uses in the other adapters.
+    const helloTimedOut = (gen, next) => {
+      if (stopped || generation !== gen || socket !== next) return
+      generation += 1
+      clearTimeout(helloTimer)
+      helloTimer = undefined
+      const previous = socket
+      socket = undefined
+      try { teardown(previous, 4001, 'hello timeout') } catch { /* already gone */ }
+      // One verdict, matching the other retryable Slack failures: overwriting
+      // it with `connecting` in the same tick hid the cause from the status.
+      handlers.onStatus({ state: 'error', error: 'Slack socket hello timed out' })
+      scheduleReconnect(generation)
+    }
+
     const open = async () => {
-      const gen = generation
+      if (stopped) return
+      const gen = ++generation
+      const previous = socket
+      socket = undefined
+      try { teardown(previous, 1000, 'replaced') } catch { /* not open */ }
+      // The deadline belongs to the socket being replaced: dropping it here
+      // keeps a late close event on that socket from finding a live timer to
+      // clear — the identity check in the close handler is the second guard.
+      clearTimeout(helloTimer)
+      helloTimer = undefined
       let url
       try { url = await openUrl() } catch (error) {
-        if (!stopped) {
-          handlers.onStatus({ state: 'error', error: error.message })
-          if (error.retryAfter === undefined && error.permanent) return
-          reconnectTimer = setTimeout(() => { if (!stopped) void open() }, (error.retryAfter ?? 5) * 1000)
-          reconnectTimer.unref?.()
-        }
+        if (stopped || generation !== gen) return
+        handlers.onStatus({ state: 'error', error: error.message })
+        if (error.retryAfter === undefined && error.permanent) return
+        scheduleReconnect(gen, error)
         return
       }
-      try { socket = new env.WebSocket(url) } catch (error) {
+      if (stopped || generation !== gen) return
+      let next
+      try {
+        // `ws` loads lazily, so the constructor is asynchronous in shape even
+        // though it stays synchronous for a test's own class; the same
+        // generation guard as every other await in this loop applies.
+        const Socket = await socketClass(env)
+        if (stopped || generation !== gen) return
+        next = new Socket(url)
+        socket = next
+      } catch (error) {
+        // A constructor that throws used to end the connection for good: no
+        // socket, no close event, no timer. It is the same kind of transient
+        // failure as a refused handshake, so it waits and tries again.
+        if (stopped || generation !== gen) return
         handlers.onStatus({ state: 'error', error: `Slack could not open a socket: ${error?.message ?? error}` })
+        scheduleReconnect(gen)
         return
       }
-      socket.addEventListener('message', (event) => {
+      next.addEventListener('message', (event) => {
         if (stopped || generation !== gen) return
         let packet
         try { packet = JSON.parse(String(event.data)) } catch { return }
         if (packet.type === 'hello') {
+          clearTimeout(helloTimer)
+          helloTimer = undefined
+          reconnectAttempt = 0
           handlers.onStatus({ state: 'ready' })
           return
         }
         // Every envelope is ACKed by echoing its id.
-        if (packet.envelope_id !== undefined && socket?.readyState === 1) {
-          try { socket.send(JSON.stringify({ envelope_id: packet.envelope_id })) } catch { /* closing */ }
+        if (packet.envelope_id !== undefined && next.readyState === 1) {
+          try { next.send(JSON.stringify({ envelope_id: packet.envelope_id })) } catch { /* closing */ }
         }
-        if (packet.type === 'disconnect') { socket.close(4000); return }
+        if (packet.type === 'disconnect') { next.close(4000); return }
         if (packet.type === 'events_api' && packet.payload?.type === 'event_callback') {
           void onEvent(packet.payload.event ?? {}).catch(error => env.log?.warn?.('ds-bot im: slack event failed: %s', error?.message ?? error))
         } else if (packet.type === 'interactive') {
           void onInteractive(packet.payload ?? {}).catch(error => env.log?.warn?.('ds-bot im: slack action failed: %s', error?.message ?? error))
         }
       })
-      socket.addEventListener('close', () => {
-        if (stopped || generation !== gen) return
+      next.addEventListener('close', () => {
+        // The identity checks come first: a close event on a torn-down socket
+        // can arrive after its replacement already armed a fresh hello deadline,
+        // and clearing that shared timer would leave the live socket unwatched.
+        if (stopped || generation !== gen || socket !== next) return
+        clearTimeout(helloTimer)
+        helloTimer = undefined
         handlers.onStatus({ state: 'connecting' })
-        reconnectTimer = setTimeout(() => { if (!stopped) void open() }, 2000)
-        reconnectTimer.unref?.()
+        scheduleReconnect(gen)
       })
-      socket.addEventListener('error', () => {})
+      next.addEventListener('error', () => {})
+      // The hello deadline is armed only after the socket exists: constructing
+      // it can throw, and a socket that never opens must not double with the
+      // close its refusal already produces.
+      clearTimeout(helloTimer)
+      helloTimer = setTimeout(() => helloTimedOut(gen, next), SOCKET_TIMEOUT)
+      helloTimer.unref?.()
     }
 
     handlers.onStatus({ state: 'connecting' })
@@ -148,7 +314,10 @@ export default {
     })()
 
     const blocksFor = (text, buttons) => {
-      const blocks = [{ type: 'section', text: { type: 'mrkdwn', text } }]
+      // A section block's `text` is capped at 3,000 characters and Slack rejects the whole
+      // message with invalid_blocks when one is longer, so long text is split here rather
+      // than left to the 4,000-character message limit.
+      const blocks = sectionsOf(String(text ?? '')).map(section => ({ type: 'section', text: { type: 'mrkdwn', text: section } }))
       if (buttons?.length > 0) {
         blocks.push({
           type: 'actions',
@@ -164,117 +333,313 @@ export default {
     }
 
     return {
-      send: async (chat, { text, buttons }) => {
+      send: async (chat, message) => {
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        const { text, buttons } = message
+        const rawText = String(text ?? '')
         const chunks = chunkMarkdown(text, TEXT_LIMIT)
-        let messageId
-        for (const [index, chunk] of chunks.entries()) {
-          const result = await api('chat.postMessage', {
-            channel: chat.key,
-            text: chunk,
-            blocks: blocksFor(toMrkdwn(chunk), index === chunks.length - 1 ? buttons : undefined),
-          })
-          messageId = String(result?.ts ?? messageId ?? '')
+        const done = delivered.get(message)?.text === rawText ? delivered.get(message) : undefined
+        let count = done?.count ?? 0
+        let messageId = done?.messageId
+        try {
+          for (const [index, chunk] of chunks.entries()) {
+            if (index < count) continue
+            if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+            const result = await api('chat.postMessage', {
+              channel: chat.key,
+              text: chunk,
+              blocks: blocksFor(toMrkdwn(chunk), index === chunks.length - 1 ? buttons : undefined),
+            })
+            messageId = String(result?.ts ?? messageId ?? '')
+            count += 1
+            delivered.set(message, { text: rawText, count, messageId })
+          }
+          delivered.delete(message)
+          return { messageId }
+        } catch (error) {
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
+          throw error
         }
-        return { messageId }
       },
       sendImage: async (chat, image) => {
         const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
+        if (stopped || stopping.signal.aborted) throw stoppedError()
         const name = image.name || 'image.png'
-        const metaResp = await env.fetch(`${apiBase(env)}files.getUploadURLExternal`, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${botToken}`,
-            'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
-          },
-          body: new URLSearchParams({ filename: name, length: String(bytes.byteLength) }),
-          signal: AbortSignal.timeout(30_000),
-        })
-        const meta = await metaResp.json().catch(() => ({}))
-        if (metaResp.status === 429) throw Object.assign(new Error('Slack rate limited the send'), { retryAfter: Number(metaResp.headers.get('retry-after')) })
-        let uploadUrl
-        try { uploadUrl = meta?.upload_url ? new URL(String(meta.upload_url)) : undefined } catch { uploadUrl = undefined }
-        const customApiHost = (() => { try { return env.config?.api ? new URL(String(env.config.api)).host : '' } catch { return '' } })()
-        const trustedSlackHost = uploadUrl !== undefined && uploadUrl.username === '' && uploadUrl.password === ''
-          && ((customApiHost !== '' && uploadUrl.host === customApiHost && (uploadUrl.protocol === 'http:' || uploadUrl.protocol === 'https:'))
-            || (uploadUrl.protocol === 'https:' && (uploadUrl.port === '' || uploadUrl.port === '443')
-              && /(^|\.)(slack\.com|slack-edge\.com|slack-files\.com)$/i.test(uploadUrl.hostname)))
-        if (!meta?.ok || !meta.file_id || !trustedSlackHost) {
-          const error = fail(meta?.error ?? (!trustedSlackHost && meta?.ok ? 'untrusted_upload_url' : `HTTP ${metaResp.status}`))
-          error.status = metaResp.status
-          if (meta?.error === undefined && !(!trustedSlackHost && meta?.ok)) {
-            error.permanent = metaResp.status >= 400 && metaResp.status < 500 && metaResp.status !== 429
-          }
-          throw error
-        }
-        const upResp = await env.fetch(uploadUrl, {
-          method: 'POST',
-          headers: { 'content-type': image.mediaType || 'application/octet-stream' },
-          body: bytes,
-          redirect: 'error',
-          signal: AbortSignal.timeout(30_000),
-        })
-        if (!upResp.ok) {
-          const error = new Error(`Slack image upload answered ${upResp.status}`)
-          error.status = upResp.status
-          if (upResp.status === 429) error.retryAfter = Number(upResp.headers.get('retry-after'))
-          error.permanent = upResp.status >= 400 && upResp.status < 500 && upResp.status !== 429
-          throw error
-        }
-        let doneResp
+        const imageTimeoutMs = fetchTimeoutOf(env, 30_000)
         try {
-          doneResp = await env.fetch(`${apiBase(env)}files.completeUploadExternal`, {
+          const { response: metaResp, body: meta } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.getUploadURLExternal`, {
             method: 'POST',
-            headers: { authorization: `Bearer ${botToken}`, 'content-type': 'application/json; charset=utf-8' },
-            body: JSON.stringify({ files: [{ id: meta.file_id, title: image.alt || name }], channel_id: chat.key }),
-            signal: AbortSignal.timeout(30_000),
+            headers: {
+              authorization: `Bearer ${botToken}`,
+              'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
+            },
+            body: new URLSearchParams({ filename: name, length: String(bytes.byteLength) }),
+            signal: stopping.signal,
+          }, async (response, signal) => {
+            const { value } = await readJson(response, { allowInvalid: true, signal })
+            return { response, body: value && typeof value === 'object' ? value : {} }
+          }, imageTimeoutMs)
+          let uploadUrl
+          try { uploadUrl = meta?.upload_url ? new URL(String(meta.upload_url)) : undefined } catch { uploadUrl = undefined }
+          const customApiHost = (() => { try { return env.config?.api ? new URL(String(env.config.api)).host : '' } catch { return '' } })()
+          const trustedSlackHost = uploadUrl !== undefined && uploadUrl.username === '' && uploadUrl.password === ''
+            && ((customApiHost !== '' && uploadUrl.host === customApiHost && (uploadUrl.protocol === 'http:' || uploadUrl.protocol === 'https:'))
+              || (uploadUrl.protocol === 'https:' && (uploadUrl.port === '' || uploadUrl.port === '443')
+                && /(^|\.)(slack\.com|slack-edge\.com|slack-files\.com)$/i.test(uploadUrl.hostname)))
+          if (!meta?.ok || !meta.file_id || !trustedSlackHost) {
+            throw fail(meta?.error ?? (!trustedSlackHost && meta?.ok ? 'untrusted_upload_url' : `HTTP ${metaResp.status}`), metaResp.status, metaResp.headers)
+          }
+          await fetchWithDeadline(env.fetch, uploadUrl, {
+            method: 'POST',
+            headers: { 'content-type': image.mediaType || 'application/octet-stream' },
+            body: bytes,
+            redirect: 'error',
+            signal: stopping.signal,
+          }, async (upResp) => {
+            try {
+              if (!upResp.ok) throw fail(`HTTP ${upResp.status}`, upResp.status, upResp.headers)
+            } finally {
+              await discardBody(upResp)
+            }
+          }, imageTimeoutMs)
+          let doneResp
+          let done
+          try {
+            ({ response: doneResp, body: done } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.completeUploadExternal`, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${botToken}`, 'content-type': 'application/json; charset=utf-8' },
+              body: JSON.stringify({ files: [{ id: meta.file_id, title: image.alt || name }], channel_id: chat.key }),
+              signal: stopping.signal,
+            }, async (response, signal) => {
+              let value
+              try {
+                ({ value } = await readJson(response, { allowInvalid: true, signal }))
+              } catch (error) {
+                if (response.ok) {
+                  throw Object.assign(new Error('Slack did not finish answering the image send'), { unknown: true, cause: error })
+                }
+                throw error
+              }
+              return { response, body: value && typeof value === 'object' ? value : {} }
+            }, imageTimeoutMs))
+          } catch (error) {
+            if (error?.unknown === true) throw error
+            if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+            if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+              throw Object.assign(new Error('Slack did not answer the image send in time'), { unknown: true })
+            }
+            throw error
+          }
+          if (!doneResp.ok || !done?.ok) throw fail(done?.error ?? `HTTP ${doneResp.status}`, doneResp.status, doneResp.headers)
+          return { messageId: String(meta.file_id) }
+        } catch (error) {
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
+          throw error
+        }
+      },
+      edit: async (chat, messageId, { text, buttons, sentLength }) => {
+        // `send` spreads a long card over several messages and answers with the last
+        // one, so the edit has to rebuild that same last chunk: rebuilding the whole
+        // card here put every earlier section back into the final message.
+        const { head, tail } = settledChunk(text, sentLength)
+        // The blocks render `body` whole: trimming it to the 4,000-character message limit
+        // first removed the closing fence of a card that nearly filled it, `toMrkdwn` then
+        // read the code as prose, and the answer ended up inside the block. Sections are
+        // what Slack caps at 3,000, and the split there reopens a fence it has to cut.
+        // The top-level `text` is a 4,000-character field that screen readers read instead
+        // of the blocks, so it carries the question plus the answer rather than the tail
+        // of the card alone — which for a settled card is just `— yes`. Its budget also
+        // has to be measured against the chunk that was sent, not against the whole card:
+        // the offset of the answer inside `head` is not the offset inside the card.
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        try {
+          await api('chat.update', {
+            channel: chat.key,
+            ts: messageId,
+            text: clipText(toMrkdwn(accessibleText(head, tail)), TEXT_LIMIT),
+            blocks: blocksFor(toMrkdwn(head + tail), buttons),
           })
         } catch (error) {
-          if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
-            throw Object.assign(new Error('Slack did not answer the image send in time'), { unknown: true })
-          }
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true) throw interruptedByStopError()
           throw error
         }
-        const done = await doneResp.json().catch(() => ({}))
-        if (doneResp.status === 429) throw Object.assign(new Error('Slack rate limited the send'), { retryAfter: Number(doneResp.headers.get('retry-after')) })
-        if (!doneResp.ok || !done?.ok) {
-          const error = fail(done?.error ?? `HTTP ${doneResp.status}`)
-          error.status = doneResp.status
-          if (done?.error === undefined) error.permanent = doneResp.status >= 400 && doneResp.status < 500 && doneResp.status !== 429
-          throw error
-        }
-        return { messageId: String(meta.file_id) }
-      },
-      edit: async (chat, messageId, { text, buttons }) => {
-        await api('chat.update', { channel: chat.key, ts: messageId, text: toMrkdwn(text).slice(0, TEXT_LIMIT), blocks: blocksFor(toMrkdwn(text).slice(0, TEXT_LIMIT), buttons) })
       },
       stop: () => {
         stopped = true
+        stopping.abort()
         generation += 1
         clearTimeout(reconnectTimer)
-        try { socket?.close(1000) } catch { /* not open */ }
+        clearTimeout(helloTimer)
+        helloTimer = undefined
+        const previous = socket
+        socket = undefined
+        try { teardown(previous, 1000, 'stop') } catch { /* not open */ }
       },
     }
   },
 }
 
-async function call(env, fields, method, params) {
-  const response = await env.fetch(`${apiBase(env)}${method}`, {
+async function call(env, fields, method, params, signal) {
+  return await fetchWithDeadline(env.fetch, `${apiBase(env)}${method}`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${String(fields.botToken ?? fields.appToken ?? '').trim()}`,
       'content-type': 'application/json; charset=utf-8',
     },
     body: JSON.stringify(params),
-  })
-  const body = await response.json().catch(() => ({}))
-  if (response.status === 429) throw Object.assign(new Error('Slack rate limited the send'), { retryAfter: Number(response.headers.get('retry-after')) })
-  if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`)
-  return body
+    ...(signal !== undefined ? { signal } : {}),
+  }, async (response, deadlineSignal) => {
+    let value
+    try {
+      ({ value } = await readJson(response, { allowInvalid: true, signal: deadlineSignal }))
+    } catch (error) {
+      // Once Slack returns HTTP 2xx on a delivery call (`chat.postMessage`),
+      // an abort/timeout while reading the body leaves delivery outcome unknown:
+      // retrying would risk posting a duplicate message.
+      if (response.ok && method === 'chat.postMessage') {
+        throw Object.assign(new Error('Slack accepted the HTTP request but did not finish the response body'), { unknown: true, cause: error })
+      }
+      throw error
+    }
+    const body = value && typeof value === 'object' ? value : {}
+    if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
+    return body
+  }, fetchTimeoutOf(env))
 }
 
-async function download(url, token, env) {
-  const response = await env.fetch(String(url ?? ''), { headers: { authorization: `Bearer ${token}` } })
-  if (!response.ok) return undefined
-  return new Uint8Array(await response.arrayBuffer())
+async function download(url, token, env, limit, signal) {
+  const response = await env.fetch(String(url ?? ''), {
+    headers: { authorization: `Bearer ${token}` },
+    signal: mediaSignal(signal),
+  })
+  if (!response.ok) {
+    await discardBody(response)
+    return undefined
+  }
+  const got = await readCappedBytes(response, limit)
+  if (got.overLimit || got.bytes === undefined) return undefined
+  return got.bytes
 }
+
+// Slack caps a section block's text at SECTION_LIMIT characters and rejects the whole
+// message when one is longer. Converted Markdown can also grow (a [label](url) link
+// becomes <url|link>), so the split is applied to the rendered text rather than to the
+// Markdown that chunkMarkdown measured.
+function sectionsOf(text) {
+  const parts = []
+  let rest = text
+  const closingMarker = `\n${FENCE}`
+  while (rest.length > SECTION_LIMIT) {
+    let at = cutAt(rest, SECTION_LIMIT)
+    let fence = fenceAt(rest, at)
+    // A cut inside a fence leaves one section with an unclosed fence and the next with
+    // stray code. The section that ends inside it closes it and the next one reopens it
+    // with the same info string, so a cut that fits the text alone has to move back to
+    // leave room for the closing marker. The reopen line is prepended to the next section
+    // and is charged to that section: taking it out of this one too shrank the cut to a
+    // single character when the fence line itself was near the limit. Moving back can land
+    // before the line that opened the fence, which turns the fence off rather than carrying
+    // a marker that no longer belongs there — so the fence is read again at the cut used.
+    for (let pass = 0; pass < 3 && fence !== null; pass += 1) {
+      // A fence line too long to leave room for text is not worth reopening: the block
+      // continues as plain text instead of growing `rest` on every pass.
+      if (fence.length + 1 + closingMarker.length >= SECTION_LIMIT) {
+        fence = null
+        at = cutAt(rest, SECTION_LIMIT)
+        break
+      }
+      const budget = SECTION_LIMIT - closingMarker.length
+      if (at <= budget) break
+      at = cutAt(rest, budget)
+      fence = fenceAt(rest, at)
+    }
+    // What is open at the cut that is really used is the state this section ends in.
+    if (fence !== null) fence = fenceAt(rest, at)
+    const closing = fence === null || at + closingMarker.length > SECTION_LIMIT ? '' : closingMarker
+    // A continuation that is longer than the text it moves to the next section would make
+    // `rest` grow instead of shrink, and the loop would never end. The bare marker keeps
+    // the block open when the info string cannot.
+    const reopen = fence === null ? null : fence.length + 1 < at ? `${fence}\n` : `${FENCE}\n`
+    const opening = reopen !== null && reopen.length < at ? reopen : ''
+    const piece = `${rest.slice(0, at).replace(/\n+$/, '')}${closing}`
+    // A run of blank lines longer than a section trims down to nothing, and Slack rejects
+    // the whole message for an empty section rather than skipping it.
+    if (piece !== '') parts.push(piece)
+    rest = `${opening}${rest.slice(at).replace(/^\n+/, '')}`
+  }
+  if (rest.trim() !== '' || parts.length === 0) parts.push(rest)
+  return parts
+}
+
+// Where one section ends: a line break in the second half of the limit when there is one,
+// otherwise the limit itself. A cut between the halves of a surrogate pair is stepped back
+// one unit, or both sections carry half an emoji.
+function cutAt(text, limit) {
+  const newline = text.lastIndexOf('\n', limit)
+  let at = newline > limit / 2 ? newline : limit
+  const before = text.charCodeAt(at - 1)
+  if (at > 1 && before >= 0xd800 && before <= 0xdbff) at -= 1
+  return at
+}
+
+// The fence a cut lands inside: the line that opened it, or null when no block is open at
+// `at`. A line that starts with a fence marker opens or closes a block, which is what both
+// Slack and this split have to agree on.
+function fenceAt(text, at) {
+  let open = null
+  for (const line of text.slice(0, at).split('\n')) {
+    const trimmed = line.trimStart()
+    if (!trimmed.startsWith(FENCE)) continue
+    // A line that opens and closes on itself is not a block: a backtick fence's info
+    // string may not contain a backtick, so ```` ```inline``` ```` is literal text. Reading
+    // it as an opener flipped the state and closed the following text as if it were code.
+    if (trimmed.slice(FENCE.length).includes(FENCE)) continue
+    open = open === null ? trimmed.trim() : null
+  }
+  return open
+}
+
+// The chunk an edit has to write. `send` spreads a long card over several messages and
+// answers with the last one, so the edit belongs to that message's own chunk. A settled
+// card arrives as the card plus `\n— <answer>`: cutting the combined text again moves
+// every boundary, and a card already near the limit comes out as the answer alone. Take
+// the chunk that was already sent and append what came after it — whole, because the
+// blocks split it by the section limit and trimming here would cut a closing fence.
+function settledChunk(text, sentLength) {
+  const whole = String(text ?? '')
+  const cut = sentLength === undefined ? whole.length : Math.max(0, Math.min(whole.length, sentLength))
+  const head = chunkMarkdown(whole.slice(0, cut), TEXT_LIMIT).at(-1) ?? ''
+  return { head, tail: whole.slice(cut) }
+}
+
+// The top-level `text` field: Slack shows it to screen readers and in notifications
+// instead of the blocks. The blocks above carry the whole card, but that field is capped
+// at 4,000 characters, so a card that nearly fills a message plus its answer has to be
+// summarised. Keeping the head of the card keeps the question; appending the answer keeps
+// the outcome. Trimming the combined text instead left exactly `— yes!!`, which named
+// neither the question nor which card it belonged to.
+// The answer is measured against the chunk that was actually sent: a card sent as two
+// messages has a card-wide `sentLength` that is longer than this chunk, and blank edges
+// the split strips make it longer still, so using it here read the answer as empty (or
+// cut into it) and the field lost the outcome.
+function accessibleText(head, tail) {
+  const answer = String(tail ?? '').replace(/^\n+/, '')
+  const whole = `${head ?? ''}${String(tail ?? '')}`
+  if (whole.length <= TEXT_LIMIT) return whole
+  if (answer === '' || answer.length >= TEXT_LIMIT) return clipText(whole, TEXT_LIMIT)
+  const room = TEXT_LIMIT - answer.length - 1
+  if (room <= 0) return clipText(whole, TEXT_LIMIT)
+  return `${clipText(String(head ?? ''), room).replace(/\s+$/, '')}\n${answer}`
+}
+
+// `String.prototype.slice` cuts between the halves of an astral character, and Slack
+// renders each half on its own as a replacement glyph.
+function clipText(text, limit) {
+  const value = String(text ?? '')
+  if (value.length <= limit) return value
+  const at = isHighSurrogate(value.charCodeAt(limit - 1)) ? limit - 1 : limit
+  return value.slice(0, at)
+}
+
+const isHighSurrogate = code => code >= 0xd800 && code <= 0xdbff

@@ -3,35 +3,87 @@
 // platform's per-message limit without breaking inside a code fence when it can help it.
 
 const escapeHtml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+const INLINE_LINK = /\[([^\]]*)\]\(([^)\s]+)\)/g
+const LINK_MARKER = '\x01'
+const LINK_ESCAPE = LINK_MARKER.repeat(2)
+const LINK_RESTORE = new RegExp(`${LINK_MARKER}(?:${LINK_MARKER}|(\\d+)${LINK_MARKER})`, 'g')
 
 // Inline Markdown inside one line or block: `code`, **bold**, _italic_, ~~strike~~,
 // [label](url). Code spans are pulled out first so markers inside them stay literal.
-function inlineHtml(line) {
+function withCodeSpans(line, renderCode, renderInline) {
   const spans = []
   const kept = line.replace(/`([^`]+)`/g, (_all, code) => {
-    spans.push(`<code>${escapeHtml(code)}</code>`)
+    spans.push(renderCode(code))
     return `\x00${spans.length - 1}\x00`
   })
-  const html = escapeHtml(kept)
-    .replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_all, label, url) => `<a href="${escapeHtml(url)}">${label}</a>`)
-    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
-    .replace(/__([^_]+)__/g, '<b>$1</b>')
-    .replace(/\*([^*]+)\*/g, '<i>$1</i>')
-    .replace(/\b_([^_]+)_\b/g, '<i>$1</i>')
-    .replace(/~~([^~]+)~~/g, '<s>$1</s>')
-  return html.replace(/\u0000(\d+)\u0000/g, (_all, index) => spans[Number(index)])
+  return renderInline(kept).replace(/\u0000(\d+)\u0000/g, (_all, index) => spans[Number(index)])
 }
 
-function inlinePlain(line) {
-  return line
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_all, label, url) => (label === url ? label : `${label} (${url})`))
+// Keep link destinations out of the emphasis matches without changing their labels.
+function withLinkDestinations(line, render) {
+  const destinations = []
+  const keep = value => {
+    destinations.push(value.replaceAll(LINK_ESCAPE, LINK_MARKER))
+    return `${LINK_MARKER}${destinations.length - 1}${LINK_MARKER}`
+  }
+  // Double literal markers first so the restore pass can tell them from URL indices.
+  return render(line.replaceAll(LINK_MARKER, LINK_ESCAPE), keep)
+    .replace(LINK_RESTORE, (_token, index) => index === undefined ? LINK_MARKER : destinations[Number(index)])
+}
+
+function inlineHtml(line) {
+  return withCodeSpans(line, code => `<code>${escapeHtml(code)}</code>`, kept =>
+    withLinkDestinations(kept, (marked, keep) => escapeHtml(marked)
+      .replace(INLINE_LINK, (_all, label, escapedUrl) => `<a href="${keep(escapedUrl.replace(/"/g, '&quot;'))}">${label}</a>`)
+      .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+      .replace(/__([^_]+)__/g, '<b>$1</b>')
+      .replace(/\*([^*]+)\*/g, '<i>$1</i>')
+      .replace(/\b_([^_]+)_\b/g, '<i>$1</i>')
+      .replace(/~~([^~]+)~~/g, '<s>$1</s>')))
+}
+
+function boldInlineHtml(line) {
+  const html = inlineHtml(line).replace(/<\/?b>/g, '')
+  const tags = []
+  let rendered = ''
+  let segment = ''
+  let hasText = false
+  let at = 0
+  for (const match of html.matchAll(/<code>[\s\S]*?<\/code>|<a href="[^"]*">|<\/?[ais]>/g)) {
+    const text = html.slice(at, match.index)
+    const tag = match[0]
+    segment += text
+    hasText ||= text !== ''
+    if (tag.startsWith('<code>') && tags.some(open => open.startsWith('<a '))) {
+      segment += tag.slice('<code>'.length, -'</code>'.length)
+      hasText = true
+    } else if (tag.startsWith('<code>')) {
+      if (hasText) rendered += '<b>' + segment + tags.slice().reverse().map(open => '</' + open[1] + '>').join('') + '</b>'
+      rendered += tag
+      segment = tags.join('')
+      hasText = false
+    } else {
+      if (tag[1] === '/') tags.pop()
+      else tags.push(tag)
+      segment += tag
+    }
+    at = match.index + tag.length
+  }
+  const tail = html.slice(at)
+  return hasText || tail !== '' ? rendered + '<b>' + segment + tail + '</b>' : rendered
+}
+
+function stripInlineFormatting(line) {
+  return withLinkDestinations(line, (marked, keep) => marked
+    .replace(INLINE_LINK, (_all, label, url) => (label === url ? keep(url) : `${label} (${keep(url)})`))
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
     .replace(/\*([^*]+)\*/g, '$1')
     .replace(/\b_([^_]+)_\b/g, '$1')
-    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1'))
 }
+
+const inlinePlain = line => withCodeSpans(line, code => code, stripInlineFormatting)
 
 // One Markdown document as blocks: fenced code stays a block of its own so chunking
 // can keep it whole; the rest splits on blank lines.
@@ -63,11 +115,101 @@ function blocks(markdown) {
   return out
 }
 
-const renderHtml = block => (block.kind === 'code'
-  ? `<pre><code${block.lang ? ` class="language-${escapeHtml(block.lang)}"` : ''}>${escapeHtml(block.lines.join('\n'))}</code></pre>`
-  : block.lines.map(inlineHtml).join('\n'))
+const codeHtmlOpen = lang => lang ? `<pre><code class="language-${escapeHtml(lang)}">` : '<pre><code>'
+const renderCodeHtml = block => `${codeHtmlOpen(block.lang)}${escapeHtml(block.lines.join('\n'))}</code></pre>`
 
 const renderPlain = block => (block.kind === 'code' ? block.lines.join('\n') : block.lines.map(inlinePlain).join('\n'))
+
+const ATX_HEADING = /^ {0,3}#{1,6}[ \t]+(.+?)\s*$/
+const LIST_ITEM = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/
+const TABLE_DELIMITER = /^:?-+:?$/
+const FENCE_LIKE = /^\s*(?:(?:[-+*]|\d+[.)])\s+|>\s*)*(?:`{3,}|~{3,})/
+
+function tableCells(line) {
+  if (/^ {0,3}[\t>]|^ {4}/.test(line) || ATX_HEADING.test(line)) return undefined
+  const cells = ['']
+  for (const part of line.trim().match(/\\.|(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|[^\\`|]+|`+|\\|\|/g) ?? []) {
+    if (part === '|') cells.push('')
+    else cells[cells.length - 1] += part.replace(/\\./g, escape => escape === '\\|' ? '|' : escape)
+  }
+  if (cells.length === 1) return undefined
+  const leadingPipe = cells[0] === ''
+  const trailingPipe = cells.at(-1) === ''
+  if (leadingPipe) cells.shift()
+  if (trailingPipe) cells.pop()
+  return { cells: cells.map(cell => cell.trim()), leadingPipe, trailingPipe }
+}
+
+function tableRow(line, header) {
+  if (LIST_ITEM.test(line)) return undefined
+  const row = tableCells(line)
+  if (row === undefined || header === undefined) return row
+  return row.cells.length === header.cells.length
+    && (!header.leadingPipe || row.leadingPipe)
+    && (!header.trailingPipe || row.trailingPipe) ? row : undefined
+}
+
+const renderLine = line => ({ html: inlineHtml(line), text: inlinePlain(line) })
+
+function telegramLines(lines, formatBefore, limit) {
+  const rendered = []
+  const tableLine = at => at < formatBefore ? lines[at] : ''
+  const fits = ({ html, text }) => points(html) <= limit && points(text) <= limit
+  const renderTableRow = (headers, row) => headers.map((header, index) => {
+    const label = row === undefined ? header : header + ':'
+    const value = row?.[index] ?? ''
+    return {
+      html: '• ' + boldInlineHtml(label) + (value ? ' ' + inlineHtml(value) : ''),
+      text: '• ' + inlinePlain(label) + (value ? ' ' + inlinePlain(value) : ''),
+    }
+  })
+  for (let at = 0; at < lines.length; at += 1) {
+    const line = lines[at]
+    if (at >= formatBefore) {
+      rendered.push(renderLine(line))
+      continue
+    }
+    const next = tableLine(at + 1)
+    if (next.includes('-')) {
+      const delimiters = tableCells(next)?.cells
+      if (delimiters?.length > 0 && delimiters.every(cell => TABLE_DELIMITER.test(cell))) {
+        const header = tableRow(line)
+        if (header?.cells.length === delimiters.length) {
+          const start = at
+          const rows = []
+          at += 1
+          let row = tableRow(tableLine(at + 1), header)
+          if (row === undefined) rows.push(renderTableRow(header.cells))
+          while (row !== undefined) {
+            at += 1
+            rows.push(renderTableRow(header.cells, row.cells))
+            row = tableRow(tableLine(at + 1), header)
+          }
+          const original = lines.slice(start, at + 1).map(renderLine)
+          const converted = {
+            html: rows.map(cells => cells.map(cell => cell.html).join('\n')).join('\n\n'),
+            text: rows.map(cells => cells.map(cell => cell.text).join('\n')).join('\n\n'),
+          }
+          if (fits(converted) && original.every(fits)) rendered.push(converted)
+          else for (const raw of original) rendered.push(raw)
+          continue
+        }
+      }
+    }
+    const original = renderLine(line)
+    const heading = ATX_HEADING.exec(line)
+    if (heading !== null && !/^#+$/.test(heading[1]) && fits(original)) {
+      const content = heading[1].replace(/[ \t]+#+$/, '')
+      const converted = { html: boldInlineHtml(content), text: inlinePlain(content) }
+      if (fits(converted)) {
+        rendered.push(converted)
+        continue
+      }
+    }
+    rendered.push(original)
+  }
+  return rendered
+}
 
 export function toPlain(markdown) {
   return blocks(markdown).map(renderPlain).join('\n')
@@ -75,10 +217,8 @@ export function toPlain(markdown) {
 
 const points = text => Array.from(text).length
 
-// Split a block that alone exceeds the limit: text at line boundaries (a line that
-// is still too long is cut where it lands — Telegram answers it as plain text), a
-// code fence into several fenced blocks.
-function forceCut(block, limit) {
+// Split oversized blocks at line boundaries and code fences into several fenced blocks.
+function forceCut(block, limit, lines) {
   if (block.kind !== 'code') {
     const chunks = []
     let html = ''
@@ -89,33 +229,38 @@ function forceCut(block, limit) {
       html = ''
       text = ''
     }
-    for (const line of block.lines) {
-      const lineHtml = inlineHtml(line)
+    for (const { html: lineHtml, text: lineText } of lines) {
       const candidate = html === '' ? lineHtml : `${html}\n${lineHtml}`
       if (points(candidate) <= limit) {
         html = candidate
-        text = text === '' ? inlinePlain(line) : `${text}\n${inlinePlain(line)}`
+        text = text === '' ? lineText : `${text}\n${lineText}`
         continue
       }
       flush()
-      // A single line over the limit is cut on its rendered text.
-      let rest = lineHtml
-      let restPlain = inlinePlain(line)
-      while (points(rest) > limit) {
-        const part = Array.from(rest).slice(0, limit).join('')
-        const plainPart = Array.from(restPlain).slice(0, limit).join('')
-        chunks.push({ html: part, text: plainPart })
-        rest = Array.from(rest).slice(limit).join('')
-        restPlain = Array.from(restPlain).slice(limit).join('')
+      if (points(lineHtml) <= limit) {
+        html = lineHtml
+        text = lineText
+        continue
       }
-      html = rest
-      text = restPlain
+      const htmlChars = Array.from(lineHtml)
+      const textChars = Array.from(lineText)
+      const width = Math.max(1, Math.trunc(limit))
+      let at = 0
+      while (htmlChars.length - at > limit) {
+        chunks.push({
+          html: htmlChars.slice(at, at + width).join(''),
+          text: textChars.slice(at, at + width).join(''),
+        })
+        at += width
+      }
+      html = htmlChars.slice(at).join('')
+      text = textChars.slice(at).join('')
     }
     flush()
     return chunks
   }
   const chunks = []
-  const open = `<pre><code${block.lang ? ` class="language-${escapeHtml(block.lang)}"` : ''}>`
+  const open = codeHtmlOpen(block.lang)
   const close = '</code></pre>'
   let body = block.lines.join('\n')
   const room = Math.max(1, limit - points(open) - points(close))
@@ -174,30 +319,115 @@ function withoutBlankEdges(text) {
 // Plain markdown chunks at a byte-pair limit: paragraphs and lines first, a
 // hard cut at the limit for one over-long run. For platforms that take
 // markdown as-is (Discord, QQ, WeCom, DingTalk, Slack has its own converter).
-export function chunkMarkdown(markdown, limit) {
+export function chunkMarkdown(markdown, limit, { unit = 'code-point' } = {}) {
   const chunks = []
   // Trim before cutting, so the first chunk cannot open and the last cannot close on
   // a blank line. A message that is only whitespace has nothing to send: it returns
   // no chunk, the same as an empty string.
   let rest = withoutBlankEdges(String(markdown ?? ''))
   if (rest.trim() === '') return chunks
+  // What is left has to fit the budget the caller asked for: code points, or UTF-16
+  // units as well when the platform counts those.
+  const fits = (text) => points(text) <= limit && (unit !== 'utf16' || text.length <= limit)
   while (rest !== '') {
-    if (points(rest) <= limit) { chunks.push(rest); break }
-    let at = limit
+    // A message that ended on blanks and a stray space holds nothing left to send; the
+    // transport would post an empty message for it.
+    if (rest.trim() === '') break
+    if (fits(rest)) { chunks.push(rest); break }
+    // `limit` counts code points while `slice` and `lastIndexOf` count UTF-16 units, so
+    // the cut index has to be converted: taken straight from the limit it lands one unit
+    // early for every astral character before it, which splits an emoji in half. A
+    // platform that counts units instead (Discord) gets a cut measured in them.
+    let at = unit === 'utf16' ? unitsWithin(rest, limit) : codeUnitIndex(rest, limit)
+    // The halfway mark of the same budget, in the same units: a separator early in the
+    // budget is not worth preferring over a cut that uses it. A platform that counts units
+    // already has its budget in them, so half of it is that number; converting half the
+    // budget through `codeUnitIndex` instead measured half the *code points*, and astral
+    // characters pushed the mark forward past a newline that sat exactly halfway in the
+    // count the platform uses, so the cut went through a link the newline would have spared.
+    const half = unit === 'utf16' ? Math.floor(limit / 2) : codeUnitIndex(rest, Math.floor(limit / 2))
     const newline = rest.lastIndexOf('\n', at)
-    if (newline > limit / 2) at = newline
+    if (newline > half) at = newline
     else {
       const space = rest.lastIndexOf(' ', at)
-      if (space > limit / 2) at = space
+      if (space > half) at = space
     }
-    chunks.push(rest.slice(0, at))
-    rest = rest.slice(at).replace(/^\s+/, '')
+    let head = rest.slice(0, at)
+    // A cut inside a CRLF leaves the `\r` on this side of the boundary; a cut just after
+    // a run of blank lines leaves them here too. Neither is content, and a transport that
+    // posts each chunk would otherwise send a message made only of line breaks.
+    if (rest[at] === '\n' && head.endsWith('\r')) head = head.slice(0, -1)
+    // A run of blank lines is walked back line by line: `(?:...)+$` on a chunk of a few
+    // thousand line breaks backtracks over every split of the run, and the work grew with
+    // the square of its length. A head with nothing but blanks carries no message at all.
+    head = trimBlankLines(head, 'end')
+    if (head.trim() !== '') chunks.push(head)
+    // Only the separator the cut landed on goes, plus any blank lines it left behind.
+    // Dropping every leading space also took the four spaces of an indented code block —
+    // and the indent of a nested list item — that happened to start the next chunk, so
+    // those lines arrived as prose and as a top-level item.
+    const next = rest.slice(at)
+    // A cut can land just before a run of blank lines, and Windows-originated messages
+    // use CRLF. Skip those whole lines (including their line break) without touching the
+    // indentation of the first line that carries content.
+    rest = trimBlankLines(next, 'start')
+    // A cut can also land inside a run of spaces that separates two words of one line.
+    // Only that separator goes: taking a single space left four or more of them at the
+    // start of the next chunk, and CommonMark reads those as an indented code block.
+    if (rest === next && next.startsWith(' ')) rest = next.replace(/^[ \t]+/, '')
   }
   return chunks
 }
 
+// Whole blank lines at one edge of `text`, dropped in a single pass. A blank line is one
+// that holds only spaces, tabs, full-width spaces or a stray CR, so `\u3000`-only lines
+// behave the same as `  `-only ones. Lines that carry content keep their own indentation.
+function trimBlankLines(text, edge) {
+  if (edge === 'start') {
+    let at = 0
+    while (at < text.length) {
+      const newline = text.indexOf('\n', at)
+      if (newline === -1 || !BLANK_EDGE_LINE.test(text.slice(at, newline))) break
+      at = newline + 1
+    }
+    return at === 0 ? text : text.slice(at)
+  }
+  let end = text.length
+  while (end > 0) {
+    const newline = text.lastIndexOf('\n', end - 1)
+    if (!BLANK_EDGE_LINE.test(text.slice(newline + 1, end))) break
+    if (newline === -1) return ''
+    end = text[newline - 1] === '\r' ? newline - 1 : newline
+  }
+  return end === text.length ? text : text.slice(0, end)
+}
+
+// The UTF-16 index of the `count`th code point of `text` (its length when it holds fewer).
+function codeUnitIndex(text, count) {
+  let at = 0
+  for (let seen = 0; seen < count && at < text.length; seen += 1) {
+    at += text.codePointAt(at) > 0xffff ? 2 : 1
+  }
+  return at
+}
+
+// The longest prefix of `text` that fits in `limit` UTF-16 units and ends on a whole
+// code point, for a platform that counts units rather than characters.
+function unitsWithin(text, limit) {
+  let at = 0
+  let used = 0
+  while (at < text.length) {
+    const width = text.codePointAt(at) > 0xffff ? 2 : 1
+    if (used + width > limit) break
+    used += width
+    at += width
+  }
+  return at
+}
+
 export function chunkTelegram(markdown, limit = 4096) {
   const chunks = []
+  let formatProse = true
   let html = ''
   let text = ''
   const flush = () => {
@@ -207,8 +437,17 @@ export function chunkTelegram(markdown, limit = 4096) {
     text = ''
   }
   for (const block of blocks(markdown)) {
-    const blockHtml = renderHtml(block)
-    const blockText = renderPlain(block)
+    let lines = []
+    if (block.kind === 'code') {
+      // A legacy opener can be an inline span or a wider fence, not an ordinary code block.
+      if (block.lang.includes('`')) formatProse = false
+    } else {
+      const fence = formatProse ? block.lines.findIndex(line => FENCE_LIKE.test(line)) : 0
+      formatProse = fence === -1
+      lines = telegramLines(block.lines, formatProse ? block.lines.length : fence, limit)
+    }
+    const blockHtml = block.kind === 'code' ? renderCodeHtml(block) : lines.map(line => line.html).join('\n')
+    const blockText = block.kind === 'code' ? renderPlain(block) : lines.map(line => line.text).join('\n')
     const candidate = html === '' ? blockHtml : `${html}\n${blockHtml}`
     if (points(candidate) <= limit) {
       html = candidate
@@ -221,7 +460,7 @@ export function chunkTelegram(markdown, limit = 4096) {
       text = blockText
       continue
     }
-    chunks.push(...forceCut(block, limit))
+    chunks.push(...forceCut(block, limit, lines))
   }
   flush()
   return chunks

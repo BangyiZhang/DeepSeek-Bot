@@ -35,12 +35,34 @@ function pageHtml() {
       <form method="post" action="/hang">
         <button type="submit">Publish delayed</button>
       </form>
+      <form method="post" action="/hang" target="_blank">
+        <button type="submit">Publish delayed blank</button>
+      </form>
+      <form method="post" action="/submit" target="_blank">
+        <button type="submit">Publish blank</button>
+      </form>
+      <form method="post" action="/redirect-submit">
+        <button type="submit">Publish redirected</button>
+      </form>
+      <form method="post" action="/receipt-submit">
+        <button type="submit">Publish receipt</button>
+      </form>
+      <form method="post" action="/reset-submit">
+        <button type="submit">Publish reset</button>
+      </form>
+      <form method="post" action="/xtruncate" target="_blank">
+        <button type="submit">Publish cross blank</button>
+      </form>
+      <form method="post" action="/truncate" target="_blank">
+        <button type="submit">Publish broken blank</button>
+      </form>
       <p id="status"></p>
     `
 }
 
 async function fixtureServer() {
-  const counters = { submit: 0, filter: 0, hang: 0, unlabeled: 0, upload: 0, delete: 0, deleteA: 0, deleteB: 0 }
+  const counters = { submit: 0, filter: 0, hang: 0, truncate: 0, redirect: 0, confirm: 0, reset: 0, unlabeled: 0, upload: 0, delete: 0, deleteA: 0, deleteB: 0 }
+  const uploads = []
   const sockets = new Set()
   const server = createServer((request, response) => {
     const path = new URL(request.url ?? '/', `http://${request.headers.host}`).pathname
@@ -50,10 +72,121 @@ async function fixtureServer() {
     }
     if (path === '/') {
       html('Write safety', pageHtml())
+    } else if (path === '/stop-form') {
+      html('Stop form', `<form method="post" action="/hang">
+        <button type="submit">Publish stopped</button>
+      </form>
+      <script>document.querySelector('form').addEventListener('submit', () => setTimeout(() => window.stop(), 300))</script>`)
+    } else if (path === '/supersede-form') {
+      html('Superseded form', `<form method="post" action="/hang">
+        <button type="submit">Publish superseded</button>
+      </form>
+      <script>document.querySelector('form').addEventListener('submit', () => setTimeout(() => { window.location.href = '/' }, 300))</script>`)
+    } else if (path === '/iframe-form') {
+      html('Iframe form', `<iframe name="hidden" style="display:none"></iframe>
+      <form method="post" action="/hang" target="hidden">
+        <button type="submit">Publish framed</button>
+      </form>
+      <script>document.querySelector('form').addEventListener('submit', () => setTimeout(() => document.querySelector('iframe').remove(), 300))</script>`)
+    } else if (path === '/closepop-form') {
+      html('Popup close form', `<form method="post" action="/redir-close-hang" target="closepop">
+        <button type="submit">Publish closed popup</button>
+      </form>
+      <script>document.querySelector('form').addEventListener('submit', () => setTimeout(() => {
+        const popup = window.open('', 'closepop')
+        if (popup) popup.close()
+      }, 300))</script>`)
+    } else if (path === '/redir-close-hang' && request.method === 'POST') {
+      counters.redirclose = (counters.redirclose ?? 0) + 1
+      request.resume()
+      // The redirect answer is delayed just long enough for the write's request
+      // listeners to attach to the popup, but still reaches it before the page
+      // closes the window: the follow-up navigation starts and is then aborted
+      // mid-flight by the close.
+      request.on('end', () => setTimeout(() => {
+        response.writeHead(302, { location: '/hang-get' })
+        response.end()
+      }, 150))
+    } else if (path === '/hang-get') {
+      // The navigation target the popup is closed in the middle of.
+      counters.hangget = (counters.hangget ?? 0) + 1
+      request.resume()
+    } else if (path === '/confirm-iframe' && request.method === 'POST') {
+      counters.confirmed = (counters.confirmed ?? 0) + 1
+      request.resume()
+      request.on('end', () => html('Confirmed', '<p>Saved</p><iframe src="/slow-stream"></iframe>'))
+    } else if (path === '/confirm-iframe-form') {
+      html('Iframe confirmation form', `<form method="post" action="/confirm-iframe">
+        <button type="submit">Publish confirmed iframe</button>
+      </form>`)
+    } else if (path === '/slow-stream') {
+      // A same-origin iframe that starts streaming inside the confirmation document
+      // and never finishes: it belongs to the result page, not to the write.
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      response.write('<!doctype html><html><body>stream')
+    } else if (path === '/bigform') {
+      const pad = Number.parseInt(new URL(request.url ?? '/', `http://${request.headers.host}`).searchParams.get('pad') ?? '10', 10)
+      html('Big form', `<div>${'A'.repeat(pad)}</div><a href="/link">Read more</a>`)
+    } else if (path === '/same-tab-truncate-form') {
+      html('Truncate form', `<form method="post" action="/drop-before-headers">
+        <button type="submit">Publish broken same tab</button>
+      </form>`)
+    } else if (path === '/drop-before-headers' && request.method === 'POST') {
+      request.resume()
+      request.on('end', () => request.socket.destroy())
+    } else if (path === '/upload-on-change') {
+      html('Immediate upload', `<input type="file" aria-label="Send file" onchange="fetch('/upload', {method:'POST', body:this.files[0]})">`)
+    } else if (path === '/review-form') {
+      html('Review form',
+        '<button form="review" name="audience" value="public" formaction="/submit" formmethod="post" formenctype="text/plain" formtarget="_self">Publish reviewed</button>' +
+        '<form id="review" method="get" action="/unlabeled"><input name="message" aria-label="Review message">' +
+        '<select name="recipients" multiple aria-label="Recipients"><option selected value="alice">Alice</option><option selected value="bob">Bob</option><option value="eve">Eve</option></select><button type="button" onclick="fetch(&quot;/upload&quot;, {method: &quot;POST&quot;, body: &quot;script payload&quot;})">Send scripted</button></form>' +
+        `<button type="button" onclick="document.querySelector('[form=review]').setAttribute('formaction', '/unlabeled')">Change destination</button>` +
+        `<button type="button" onclick="document.querySelector('[form=review]').setAttribute('formmethod', 'get')">Change method</button>`)
+    } else if (path === '/intercept-form') {
+      const mode = new URL(request.url, 'http://localhost').searchParams.get('mode')
+      const handler = mode === 'inline' ? ' onsubmit="replace(event)"' : ''
+      const listen = mode === 'listener' ? "document.querySelector('form').addEventListener('submit', replace)"
+        : mode === 'delegated' ? "document.addEventListener('submit', replace)" : ''
+      html('Intercepted form', '<form method="post" action="/submit"' + handler + '><input name="message" value="nominal payload"><button type="submit">Publish intercepted</button></form>' +
+        '<script>function replace(event) { event.preventDefault(); fetch("/upload", {method: "POST", body: "different payload"}) }; ' + listen + '</script>')
     } else if (path === '/submit' && request.method === 'POST') {
       counters.submit += 1
       request.resume()
       request.on('end', () => html('Submitted', '<p>Saved</p>'))
+    } else if (path === '/redirect-submit' && request.method === 'POST') {
+      counters.redirect += 1
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(302, { location: '/confirm-slow' })
+        response.end()
+      })
+    } else if (path === '/receipt-submit' && request.method === 'POST') {
+      counters.receipt = (counters.receipt ?? 0) + 1
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(302, { location: '/download' })
+        response.end()
+      })
+    } else if (path === '/xtruncate' && request.method === 'POST') {
+      // A write whose outcome lives on another origin: the response redirects
+      // cross-origin and then dies mid-body.
+      counters.xtruncate = (counters.xtruncate ?? 0) + 1
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(302, { location: 'http://' + request.headers.host.replace('127.0.0.1', 'localhost') + '/truncate' })
+        response.end()
+      })
+    } else if (path === '/reset-submit' && request.method === 'POST') {
+      counters.reset += 1
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(205)
+        response.end()
+      })
+    } else if (path === '/confirm-slow') {
+      counters.confirm += 1
+      request.resume()
     } else if (path === '/unlabeled' && request.method === 'POST') {
       counters.unlabeled += 1
       request.resume()
@@ -61,7 +194,9 @@ async function fixtureServer() {
     } else if (path === '/upload' && request.method === 'POST') {
       counters.upload += 1
       request.resume()
-      request.on('end', () => html('Uploaded', '<p>Uploaded</p>'))
+      const chunks = []
+      request.on('data', chunk => chunks.push(chunk))
+      request.on('end', () => { uploads.push(Buffer.concat(chunks).toString()); html('Uploaded', '<p>Uploaded</p>') })
     } else if (path === '/delete' && request.method === 'POST') {
       counters.delete += 1
       const item = new URL(request.url ?? '/', `http://${request.headers.host}`).searchParams.get('item')
@@ -79,6 +214,12 @@ async function fixtureServer() {
       html('Filtered', '<p>Filtered</p>')
     } else if (path === '/link') {
       html('Link target', '<p>Link opened</p>')
+    } else if (path === '/cross-download') {
+      const external = 'http://' + request.headers.host.replace('127.0.0.1', 'localhost') + '/download'
+      html('External downloads', '<a href="' + external + '">Download external</a><a href="/download-redirect">Download redirected</a><a download="inline.txt" href="data:text/plain,inline-private-data">Download inline</a>')
+    } else if (path === '/download-redirect') {
+      response.writeHead(302, { location: 'http://' + request.headers.host.replace('127.0.0.1', 'localhost') + '/download' })
+      response.end()
     } else if (path === '/download') {
       response.writeHead(200, {
         'content-type': 'text/plain',
@@ -102,15 +243,25 @@ async function fixtureServer() {
       response.write('partial')
       setTimeout(() => request.socket.destroy(), 25)
     } else if (path === '/hang' && request.method === 'POST') {
+      // A write whose outcome stays unknown: the server receives it in full and
+      // never answers. The teardown closes the socket.
       counters.hang += 1
       request.resume()
-      request.on('end', () => {
+      request.on('end', () => {})
+    } else if (path === '/truncate') {
+      // The response starts and dies in the middle of the body: the navigation
+      // commits but no complete document ever arrives.
+      counters.truncate += 1
+      request.resume()
+      const truncateBody = () => {
         response.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'content-length': '1000',
         })
         response.write('<!doctype html><html><body>Still waiting', () => request.socket.destroy())
-      })
+      }
+      if (request.method === 'POST') request.on('end', truncateBody)
+      else truncateBody()
     } else {
       response.writeHead(404)
       response.end()
@@ -126,6 +277,7 @@ async function fixtureServer() {
   return {
     url,
     counters,
+    uploads,
     async close() {
       for (const socket of sockets) socket.destroy()
       await new Promise(resolve => server.close(resolve))
@@ -154,16 +306,24 @@ async function waitFor(check) {
   }
 }
 
-// `roots(profileRoot)`: the folders an upload may come from.
-async function setup(t, { roots, ...options } = {}) {
+// `roots(profileRoot)`: the folders an upload may come from. Newer cases pass an
+// action timeout before either an options object or the roots shorthand.
+async function setup(t, timeoutOrOptions = {}, rootsOrOptions) {
+  const timed = typeof timeoutOrOptions === 'number'
+  const supplied = timed
+    ? typeof rootsOrOptions === 'function' ? { roots: rootsOrOptions } : rootsOrOptions ?? {}
+    : timeoutOrOptions
+  const { roots, ...options } = supplied
   const fixture = await fixtureServer()
   let profileRoot
   let session
   t.after(async () => {
-    await session?.close().catch(() => {})
     try {
+      // The server goes first: its open sockets are what hanging navigations wait on,
+      // and the browser context closes slowly while they are held.
       await fixture.close()
     } finally {
+      await session?.close().catch(() => {})
       if (profileRoot) await rm(profileRoot, { recursive: true, force: true })
     }
   })
@@ -173,6 +333,7 @@ async function setup(t, { roots, ...options } = {}) {
     profileRoot,
     downloadDir: join(profileRoot, 'downloads'),
     ...browserOptions,
+    ...(timed ? { actionTimeout: timeoutOrOptions } : {}),
     ...options,
     ...(roots ? { uploadRoots: async () => roots(profileRoot) } : {}),
   })
@@ -392,8 +553,98 @@ test('type with submit gates POST forms but not GET forms', async (t) => {
   assert.equal(actions.length, 2)
 })
 
+test('a scripted Send button inside a form requires manual approval', async t => {
+  const { fixture, session } = await setup(t, 1500)
+  const snapshot = await session.open(new URL('review-form', fixture.url).href)
+  const ref = findRef(snapshot, 'Send scripted')
+  const actions = []
+  await assert.rejects(gateScope.run(action => {
+    actions.push(action)
+    if (!action.evidenceComplete) throw new Error('manual approval required')
+  }, () => session.click(ref)), /manual approval required/)
+  assert.equal(actions.length, 1)
+  assert.equal(actions[0].kind, 'post')
+  assert.equal(actions[0].evidenceComplete, false)
+  assert.equal(fixture.counters.upload, 0)
+  assert.equal(fixture.counters.submit, 0)
+  await gateScope.run(() => {}, () => session.click(ref))
+  await waitFor(() => fixture.counters.upload === 1)
+  assert.equal(fixture.counters.submit, 0, 'the handler does not submit the surrounding form')
+})
+
+for (const mode of ['inline', 'listener', 'delegated']) test('native submit intercepted by ' + mode + ' script stays manual', async t => {
+  const { fixture, session } = await setup(t, 1500)
+  const snapshot = await session.open(new URL('intercept-form?mode=' + mode, fixture.url).href)
+  const ref = findRef(snapshot, 'Publish intercepted')
+  const actions = []
+  await assert.rejects(gateScope.run(action => {
+    actions.push(action)
+    if (!action.evidenceComplete) throw new Error('manual approval required')
+  }, () => session.click(ref)), /manual approval required/)
+  assert.equal(actions[0].destination, new URL('submit', fixture.url).href)
+  assert.equal(actions[0].fields.find(field => field.name === 'message').value, 'nominal payload')
+  assert.equal(actions[0].evidenceComplete, false)
+  assert.equal(fixture.counters.submit, 0)
+  assert.equal(fixture.counters.upload, 0)
+  await gateScope.run(() => {}, () => session.click(ref))
+  await waitFor(() => fixture.uploads.length === 1)
+  assert.deepEqual(fixture.uploads, ['different payload'])
+  assert.equal(fixture.counters.submit, 0)
+})
+
+for (const mode of ['type', 'press']) test(mode + ' Enter describes the nominal submitter and recipients for manual approval', async t => {
+  const { fixture, session } = await setup(t, 1500)
+  const snapshot = await session.open(new URL('review-form', fixture.url).href)
+  const ref = findRef(snapshot, 'Review message')
+  const actions = []
+  if (mode === 'press') await session.type(ref, 'hello')
+  await gateScope.run(action => { actions.push(action) }, () => mode === 'type' ? session.type(ref, 'hello', true) : session.press('Enter'))
+  await waitFor(() => fixture.counters.submit === 1)
+  assert.equal(fixture.counters.unlabeled, 0)
+  assert.equal(actions.length, 1)
+  const action = actions[0]
+  assert.equal(action.destination, new URL('submit', fixture.url).href)
+  assert.equal(action.method, 'post')
+  assert.equal(action.enctype, 'text/plain')
+  assert.equal(action.target, '_self')
+  assert.equal(action.evidenceComplete, false)
+  assert.deepEqual(action.fields.find(field => field.name === 'recipients').value, ['alice', 'bob'])
+  assert.equal(action.fields.find(field => field.name === 'audience').value, 'public')
+})
+
+for (const change of ['recipients', 'destination', 'method']) test('pending form approval rejects changed ' + change, async t => {
+  const { fixture, session } = await setup(t, 1500)
+  const snapshot = await session.open(new URL('review-form', fixture.url).href)
+  const gate = async action => {
+    assert.equal(action.evidenceComplete, false)
+    if (change === 'recipients') await session.select(findRef(snapshot, 'Recipients'), ['alice', 'eve'])
+    else {
+      await session.click(findRef(snapshot, 'Change ' + change))
+      await session.type(findRef(snapshot, 'Review message'), 'hello')
+    }
+  }
+  await assert.rejects(gateScope.run(gate, () => session.type(findRef(snapshot, 'Review message'), 'hello', true)), /action changed while approval was pending/)
+  assert.equal(fixture.counters.submit, 0)
+  assert.equal(fixture.counters.unlabeled, 0)
+})
+
+test('download execution stays in the reviewed directory when configuration changes', async t => {
+  let destination
+  const { fixture, profileRoot, session } = await setup(t, 1500, { downloadDir: async () => destination })
+  const reviewed = join(profileRoot, 'reviewed')
+  const changed = join(profileRoot, 'changed')
+  destination = reviewed
+  const result = await gateScope.run(action => {
+    assert.equal(action.directory, reviewed)
+    destination = changed
+  }, () => session.open(new URL('download', fixture.url).href))
+  assert.ok(result.includes(join(reviewed, 'report.txt')))
+  assert.equal(await readFile(join(reviewed, 'report.txt'), 'utf8'), 'download contents')
+  await assert.rejects(readdir(changed), { code: 'ENOENT' })
+})
+
 test('unknown POST results block repeats until the page is observed', { timeout: 15_000 }, async (t) => {
-  const { fixture, session } = await setup(t)
+  const { fixture, session } = await setup(t, 1500)
   const actions = []
   const gate = action => { actions.push(action) }
   const snapshot = await session.open(fixture.url)
@@ -412,12 +663,384 @@ test('unknown POST results block repeats until the page is observed', { timeout:
   assert.equal(fixture.counters.hang, 1)
   assert.equal(actions.length, 1)
 
-  await session.snapshotText()
-  await session.open(fixture.url)
-  const nextSnapshot = await session.snapshotText()
-  await gateScope.run(gate, () => session.click(findRef(nextSnapshot, 'Publish delayed')))
+  // A tab whose navigation never finishes stops answering renderer protocol calls,
+  // so it cannot be snapshotted while it hangs. Re-navigating cancels the pending
+  // navigation, brings the renderer back, and the returned snapshot counts as the
+  // observation that lifts the lock.
+  const recovered = await session.open(fixture.url)
+  await gateScope.run(gate, () => session.click(findRef(recovered, 'Publish delayed')))
   assert.equal(actions.length, 2)
   assert.equal(fixture.counters.hang, 2)
+})
+
+test('a bare numeric ref resolves its frame-qualified form after navigation', async (t) => {
+  const { fixture, session } = await setup(t)
+  const gate = () => {}
+  let snapshot = await session.open(fixture.url)
+  snapshot = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Read link')))
+  snapshot = await session.open(fixture.url)
+  const qualified = findRef(snapshot, 'Publish')
+  assert.match(qualified, /^f\d+e\d+$/)
+  const bare = qualified.match(/e(\d+)$/)[1]
+  await assert.rejects(session.click(`e${bare}`), /No element e\d+\./)
+  await gateScope.run(gate, () => session.click(bare))
+  await waitFor(() => fixture.counters.submit === 1)
+})
+
+test('a hanging target=_blank POST blocks its repeat until the page is observed', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+  const ref = findRef(snapshot, 'Publish delayed blank')
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+  assert.match(result, /Title: /)
+
+  // Step one: repeating the write is blocked before it reaches the gate or the
+  // server. No snapshot or tab switch may happen first: both would count as
+  // observing the page, which is exactly what the lock waits for. The new tab
+  // may not even exist as a page while its navigation never commits; the lock
+  // must hold either way.
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish delayed blank" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+
+  // Step two: observing the page lifts the lock, so the same click is gated again
+  // and the server sees the repeated write.
+  await session.snapshotText()
+  const originalTab = (await session.tabs()).findIndex(tab => tab.url === fixture.url)
+  assert.notEqual(originalTab, -1)
+  const page = await session.selectTab(originalTab)
+  await gateScope.run(gate, () => session.click(findRef(page, 'Publish delayed blank')))
+  assert.equal(actions.length, 2)
+  await waitFor(() => fixture.counters.hang === 2)
+})
+
+test('a target=_blank POST whose response dies mid-body is reported as unknown', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+  const ref = findRef(snapshot, 'Publish broken blank')
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.truncate, 1)
+  assert.equal(actions.length, 1)
+
+  // The repeat is blocked before any observation, before the gate and the server.
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish broken blank" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.truncate, 1)
+  assert.equal(actions.length, 1)
+
+  // The truncated document keeps the write's own URL, so the popup itself carries
+  // the evidence. Observing the popup — not the tab the write started from —
+  // lifts the lock: nothing has touched the original tab up to this point.
+  const popupTab = (await session.tabs()).findIndex(tab => tab.url !== fixture.url)
+  assert.notEqual(popupTab, -1)
+  await session.selectTab(popupTab)
+  const originalTab = (await session.tabs()).findIndex(tab => tab.url === fixture.url)
+  assert.notEqual(originalTab, -1)
+  const page = await session.selectTab(originalTab)
+  await gateScope.run(gate, () => session.click(findRef(page, 'Publish broken blank')))
+  assert.equal(actions.length, 2)
+  await waitFor(() => fixture.counters.truncate === 2)
+})
+
+test('a hanging popup left behind does not poison later writes from the same tab', { timeout: 20_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+
+  // The first write opens a popup whose response never arrives. The write ends
+  // unknown, and the hanging window stays open in the browser afterwards.
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish delayed blank')))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+
+  // Observing the page lifts the lock. The hanging popup is still there, and the
+  // browser target list still replays it when the next write starts watching.
+  await session.snapshotText()
+
+  // A fast same-tab write from the same opener must not inherit the leftover
+  // popup: it completes with its normal snapshot instead of stalling on the
+  // hanging target into another unknown result.
+  const publish = await gateScope.run(gate, () => session.click(findRef(result, 'Publish')))
+  assert.doesNotMatch(publish, /result is unknown/)
+  assert.match(publish, /Saved/)
+  assert.equal(actions.length, 2)
+  await waitFor(() => fixture.counters.submit === 1)
+})
+
+test('a POST redirected to a slow confirmation does not return the old form as normal', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const gate = () => {}
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish redirected')))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.redirect, 1)
+  assert.equal(fixture.counters.confirm, 1)
+})
+
+test('a POST answered with 205 stays a normal write result', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t)
+  const gate = () => {}
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish reset')))
+  assert.doesNotMatch(result, /result is unknown/)
+  assert.match(result, /Publish reset/)
+  assert.equal(fixture.counters.reset, 1)
+})
+
+test('a POST redirected to a same-origin receipt download is not an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t)
+  const gate = () => {}
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish receipt')))
+  assert.doesNotMatch(result, /result is unknown/)
+  assert.match(result, /Downloaded "report.txt" to /)
+  assert.equal(fixture.counters.receipt, 1)
+})
+
+test('a POST aborted by window.stop() still counts as an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(new URL('stop-form', fixture.url).href)
+  const ref = findRef(snapshot, 'Publish stopped')
+  // window.stop() aborts the in-flight navigation with the same net::ERR_ABORTED a
+  // download handoff produces, but no download ever arrives. The server may already
+  // have executed the write while its outcome is never observed: the result must
+  // stay unknown and the retry lock must hold.
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish stopped" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+})
+
+test('a POST superseded by another navigation still counts as an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(new URL('supersede-form', fixture.url).href)
+  const ref = findRef(snapshot, 'Publish superseded')
+  // The in-flight write navigation is cancelled by a second navigation before its
+  // response arrives. Its net::ERR_ABORTED is no download handoff: the write's
+  // outcome is never observed.
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+
+  // The second navigation replaced the document, so the element no longer
+  // resolves — but the retry lock is what must answer, not a missing ref.
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish superseded" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+})
+
+test('a POST into an iframe removed before the response still counts as an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(new URL('iframe-form', fixture.url).href)
+  const ref = findRef(snapshot, 'Publish framed')
+  // Removing the iframe the write navigates aborts it with net::ERR_ABORTED, just
+  // like a download handoff — except nothing ever observes the write's outcome.
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish framed" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.hang, 1)
+  assert.equal(actions.length, 1)
+})
+
+test('a POST in a popup closed before the response still counts as an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(new URL('closepop-form', fixture.url).href)
+  const ref = findRef(snapshot, 'Publish closed popup')
+  // Closing the window the write navigates aborts its follow-up navigation with
+  // net::ERR_ABORTED — indistinguishable on the wire from a download handoff,
+  // except that no download ever arrives and the outcome is never observed.
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(result, /Do not repeat it/)
+  assert.equal(fixture.counters.redirclose, 1)
+  assert.equal(actions.length, 1)
+
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish closed popup" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.redirclose, 1)
+  assert.equal(actions.length, 1)
+})
+
+test('a confirmation page mounting a slow streaming iframe does not become an unknown write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const gate = () => {}
+  const snapshot = await session.open(new URL('confirm-iframe-form', fixture.url).href)
+  // The write's response document mounts a same-origin sub-iframe that streams
+  // forever. That navigation belongs to the result page, not to the write: it
+  // must not hold the write's requests open until they time out as unknown.
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish confirmed iframe')))
+  assert.doesNotMatch(result, /result is unknown/)
+  assert.match(result, /Saved/)
+  assert.equal(fixture.counters.confirmed, 1)
+})
+
+test('a cross-origin truncated popup carries the write observation', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+  const ref = findRef(snapshot, 'Publish cross blank')
+  const result = await gateScope.run(gate, () => session.click(ref))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.equal(fixture.counters.xtruncate, 1)
+  assert.equal(actions.length, 1)
+
+  await assert.rejects(
+    gateScope.run(gate, () => session.click(ref)),
+    /An earlier "Publish cross blank" action.*Do not repeat it unless the page shows it did not go through/,
+  )
+  assert.equal(fixture.counters.xtruncate, 1)
+  assert.equal(actions.length, 1)
+
+  // The popup keeps its cross-origin URL: it is where the write's evidence lives.
+  // Observing it — not only the tab the write started from — must count towards
+  // lifting the lock.
+  const popupTab = (await session.tabs()).findIndex(tab => tab.url !== fixture.url)
+  assert.notEqual(popupTab, -1)
+  const observed = await session.selectTab(popupTab)
+  assert.match(observed, /localhost/)
+  const originalTab = (await session.tabs()).findIndex(tab => tab.url === fixture.url)
+  assert.notEqual(originalTab, -1)
+  const page = await session.selectTab(originalTab)
+  await gateScope.run(gate, () => session.click(findRef(page, 'Publish cross blank')))
+  assert.equal(actions.length, 2)
+  await waitFor(() => fixture.counters.xtruncate === 2)
+})
+
+test('cross-origin popup bindings expire after observation and do not unlock later writes', { timeout: 25_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish cross blank')))
+  assert.match(result, /was sent, but its result is unknown/)
+
+  // Observe the cross-origin popup (localhost) to lift the first 127.0.0.1 lock.
+  const popupTab = (await session.tabs()).findIndex(tab => tab.url !== fixture.url)
+  assert.notEqual(popupTab, -1)
+  await session.selectTab(popupTab)
+
+  // Trigger a second, unrelated unknown write on 127.0.0.1 (no popup).
+  const originalTab = (await session.tabs()).findIndex(tab => tab.url === fixture.url)
+  assert.notEqual(originalTab, -1)
+  const backOnOriginal = await session.selectTab(originalTab)
+  const secondUnknown = await gateScope.run(gate, () => session.click(findRef(backOnOriginal, 'Publish delayed')))
+  assert.match(secondUnknown, /was sent, but its result is unknown/)
+
+  // Returning to the old cross-origin popup without navigating it must NOT unlock
+  // the second write: its binding belonged only to the first unknown write.
+  await session.selectTab(popupTab)
+  await session.open('about:blank')
+  const blocked = await gateScope.run(gate, () => session.open(new URL('download', fixture.url).href))
+  assert.match(blocked, /An earlier "Publish delayed" action on 127\.0\.0\.1 has an unknown result/)
+})
+
+test('explicit session.open to an unrelated origin after chrome-error does not unlock the write', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(new URL('same-tab-truncate-form', fixture.url).href)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish broken same tab')))
+  assert.match(result, /was sent, but its result is unknown/)
+  assert.match(session.url(), /^chrome-error:\/\//)
+
+  // Explicitly navigating away to another origin (localhost) must drop the
+  // chrome-error fallback binding rather than adopting localhost as evidence for
+  // the 127.0.0.1 write.
+  await session.open(fixture.url.replace('127.0.0.1', 'localhost'))
+  await session.open('about:blank')
+  const blocked = await gateScope.run(gate, () => session.open(new URL('download', fixture.url).href))
+  assert.match(blocked, /An earlier "Publish broken same tab" action on 127\.0\.0\.1 has an unknown result/)
+})
+
+test('a truncated snapshot only resolves refs the model can see', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t, 1500)
+  // A link past the snapshot cut never reached the model, so its ref must not
+  // resolve through the bare-number fallback. The number itself is stable across
+  // navigations of the same document structure: the small page reveals it.
+  const small = await session.open(new URL('bigform?pad=10', fixture.url).href)
+  const qualifiedSmall = findRef(small, 'Read more')
+  const bare = qualifiedSmall.match(/e(\d+)$/)[1]
+  const truncated = await session.open(new URL('bigform?pad=50000', fixture.url).href)
+  assert.match(truncated, /snapshot cut at 40000 characters/)
+  assert.doesNotMatch(truncated, /Read more/)
+  await assert.rejects(session.click(bare), /No element e\d+\./)
+  // The page itself is unaffected: a ref visible inside the cut still resolves
+  // through the same bare-number fallback.
+  const visible = truncated.match(/\[ref=((?:f\d+)?e2)\]/)?.[1]
+  assert.ok(visible, `no visible ref e2 in:\n${truncated.slice(0, 400)}`)
+  await session.click('2')
+})
+
+test('a fast target=_blank POST form completes with a normal snapshot', { timeout: 15_000 }, async (t) => {
+  const { fixture, session } = await setup(t)
+  const actions = []
+  const gate = action => { actions.push(action) }
+  const snapshot = await session.open(fixture.url)
+  const result = await gateScope.run(gate, () => session.click(findRef(snapshot, 'Publish blank')))
+  assert.doesNotMatch(result, /result is unknown/)
+  assert.match(result, /Saved/)
+  assert.equal(actions.length, 1)
+  await waitFor(() => fixture.counters.submit === 1)
+  const tabs = await session.tabs()
+  assert.equal(tabs.length, 2)
+  assert.equal(tabs.find(tab => tab.current)?.url, new URL('submit', fixture.url).href)
+
+  // The write was fully observed, so nothing locks a later one on this origin.
+  const originalTab = tabs.findIndex(tab => tab.url === fixture.url)
+  assert.notEqual(originalTab, -1)
+  const page = await session.selectTab(originalTab)
+  const again = await gateScope.run(gate, () => session.click(findRef(page, 'Publish blank')))
+  assert.doesNotMatch(again, /result is unknown/)
+  assert.equal(actions.length, 2)
+  await waitFor(() => fixture.counters.submit === 2)
 })
 
 test('browser_task driver tools inherit the outer authorization gate', async (t) => {
@@ -524,6 +1147,24 @@ test('uploads are confined to allowed roots and gated before setting files', asy
   assert.equal(fixture.counters.upload, 0)
 })
 
+test('upload handlers receive no files until manual approval', async t => {
+  const { fixture, profileRoot, session } = await setup(t, 1500, root => [root])
+  const file = join(profileRoot, 'private.txt')
+  await writeFile(file, 'private upload payload')
+  const snapshot = await session.open(new URL('upload-on-change', fixture.url).href)
+  const ref = findRef(snapshot, 'Send file')
+  const actions = []
+  await assert.rejects(gateScope.run(action => {
+    actions.push(action)
+    if (!action.evidenceComplete) throw new Error('Manual upload review required')
+  }, () => session.upload(ref, [file])), /Manual upload review required/)
+  assert.equal(actions[0].evidenceComplete, false)
+  assert.equal(fixture.counters.upload, 0)
+  await gateScope.run(() => {}, () => session.upload(ref, [file]))
+  await waitFor(() => fixture.uploads.length === 1)
+  assert.deepEqual(fixture.uploads, ['private upload payload'])
+})
+
 test('standalone uploads without configured roots are refused', async (t) => {
   const { fixture, profileRoot, session } = await setup(t)
   const file = join(profileRoot, 'notes.txt')
@@ -573,6 +1214,39 @@ test('mounted downloads and uploads fall back to the team folder', async t => {
   assert.ok(result.includes(join(team, 'report.txt')))
   assert.match(result, /report\.txt/u)
   assert.equal(await readFile(join(team, 'report.txt'), 'utf8'), 'download contents')
+})
+
+for (const label of ['Download external', 'Download redirected']) test('download evidence identifies the actual source for ' + label, async t => {
+  const { fixture, profileRoot, session } = await setup(t, 1500)
+  const snapshot = await session.open(new URL('cross-download', fixture.url).href)
+  const actions = []
+  const result = await gateScope.run(action => { actions.push(action); throw new Error('Download source denied') }, () => session.click(findRef(snapshot, label)))
+  const source = new URL('download', fixture.url)
+  source.hostname = 'localhost'
+  assert.equal(actions.length, 1)
+  assert.equal(actions[0].host, '127.0.0.1', 'the initiating page remains separate')
+  assert.equal(actions[0].sourceUrl, source.href)
+  assert.equal(actions[0].sourceOrigin, source.origin)
+  assert.equal(actions[0].sourceHost, 'localhost')
+  assert.equal(actions[0].evidenceComplete, true)
+  assert.match(result, /Download source denied/)
+  assert.deepEqual(await readdir(join(profileRoot, 'downloads')).catch(() => []), [])
+})
+
+for (const mode of ['query', 'inline']) test('download evidence with ' + mode + ' data stays manual without exposing it', async t => {
+  const { fixture, profileRoot, session } = await setup(t, 1500)
+  const snapshot = await session.open(new URL('cross-download', fixture.url).href)
+  const actions = []
+  const result = await gateScope.run(action => {
+    actions.push(action)
+    if (!action.evidenceComplete) throw new Error('Manual source review required')
+  }, () => mode === 'query' ? session.open(new URL('download?token=download-private-data', fixture.url).href) : session.click(findRef(snapshot, 'Download inline')))
+  assert.equal(actions.length, 1)
+  assert.equal(actions[0].evidenceComplete, false)
+  assert.equal(actions[0].sourceProtocol, mode === 'query' ? 'http:' : 'data:')
+  assert.doesNotMatch(JSON.stringify(actions[0]), /download-private-data|inline-private-data/)
+  assert.match(result, /Manual source review required/)
+  assert.deepEqual(await readdir(join(profileRoot, 'downloads')).catch(() => []), [])
 })
 
 test('opening a direct attachment URL saves the download instead of throwing', async (t) => {

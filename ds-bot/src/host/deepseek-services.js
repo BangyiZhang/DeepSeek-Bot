@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { serviceOf } from './services.js'
 import { own } from './store.js'
 
 // The text answer every team tool gives (tools.js exports the same shape).
@@ -52,6 +53,9 @@ export function normalizeServices(input) {
   if (input?.ocr === true) out.ocr = true
   if (input?.tts === 'deepseek' || input?.tts === 'system') out.tts = input.tts
   if (VOICES.includes(input?.voice)) out.voice = input.voice
+  // `asr` is a boolean flag, not a service default: absent reads as enabled so an
+  // upgrade never silences a dictation selection the user already made.
+  if (input?.asr === true || input?.asr === false) out.asr = input.asr
   return out
 }
 const servicePrefs = rt => ({ ...defaultServices(), ...normalizeServices(rt.state?.prefs?.deepseekServices) })
@@ -161,6 +165,7 @@ export function install(rt) {
     const key = await resolveKey()
     const deadline = new AbortController()
     const timer = timeoutMs === undefined ? undefined : setTimeout(() => deadline.abort(new Error('DeepSeek did not answer in time')), timeoutMs)
+    timer?.unref?.()
     const combined = AbortSignal.any([lifetime.signal, deadline.signal, ...(signal === undefined ? [] : [signal])])
     let response
     try {
@@ -181,18 +186,30 @@ export function install(rt) {
     // their own failure text.
     const read = async (maxBytes) => {
       const reader = response.body?.getReader?.()
-      if (reader === undefined) return new Uint8Array(await response.arrayBuffer())
-      const chunks = []
-      let size = 0
-      for (;;) {
-        const { done: ended, value } = await reader.read()
-        if (ended) break
-        size += value.byteLength
-        if (size > maxBytes) {
-          await reader.cancel().catch(() => {})
+      if (reader === undefined) {
+        const whole = new Uint8Array(await response.arrayBuffer())
+        if (whole.byteLength > maxBytes) {
           throw refused(`DeepSeek returned more data than expected (over ${Math.floor(maxBytes / 1024 / 1024)} MiB)`)
         }
-        chunks.push(value)
+        return whole
+      }
+      const chunks = []
+      let size = 0
+      try {
+        for (;;) {
+          const { done: ended, value } = await reader.read()
+          if (ended) break
+          size += value.byteLength
+          if (size > maxBytes) {
+            throw refused(`DeepSeek returned more data than expected (over ${Math.floor(maxBytes / 1024 / 1024)} MiB)`)
+          }
+          chunks.push(value)
+        }
+      } catch (error) {
+        await reader.cancel().catch(() => {})
+        throw error
+      } finally {
+        reader.releaseLock?.()
       }
       return concat(chunks)
     }
@@ -253,6 +270,20 @@ export function install(rt) {
       return { ref: DEFAULT_REF, configured: false }
     })
   }
+  let asrRefreshTimer
+  const cancelAsrRefresh = () => {
+    clearTimeout(asrRefreshTimer)
+    asrRefreshTimer = undefined
+  }
+  const scheduleAsrRefresh = () => {
+    if (lifetime.signal.aborted || asrRefreshTimer !== undefined) return
+    asrRefreshTimer = setTimeout(() => {
+      asrRefreshTimer = undefined
+      void refreshAsrKey()
+    }, 100)
+    asrRefreshTimer.unref?.()
+  }
+  lifetime.signal.addEventListener('abort', cancelAsrRefresh, { once: true })
 
   async function transcribe(input, signal) {
     const audio = input?.audio
@@ -318,24 +349,34 @@ export function install(rt) {
       async cancel() {},
     },
     async transcribe(input, signal) {
-      if (asrReady !== true) await refreshAsrKey()
+      // Fail closed even when the speech Remote still selects this provider: the
+      // UI saves `off` first and only then tries to move the selection, so a failed
+      // or never-attempted move — or a direct configure — must not spend the key.
+      // Cold start loads first, the same guarantee the status and config endpoints carry.
+      await rt.load?.()
+      if (servicePrefs(rt).asr === false) {
+        throw new Error('DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer.')
+      }
       if (asrReady !== true) {
-        const key = await describeKey()
-        throw new Error(key.reason ?? `DeepSeek speech recognition needs the DeepSeek API key (${key.ref}); set it under Settings → Models.`)
+        const key = await refreshAsrKey()
+        if (asrReady !== true && key.configured !== true) {
+          throw new Error(key.reason ?? `DeepSeek speech recognition needs the DeepSeek API key (${key.ref}); set it under Settings → Models.`)
+        }
       }
       return transcribe(input, signal)
     },
   }
-  void refreshAsrKey()
+  scheduleAsrRefresh()
 
   const mountAsr = (sub) => {
     sub.effect(() => {
       let unregister
       try {
-        const service = ctx.get?.('speechToText') ?? ctx.speechToText
+        const service = serviceOf(ctx, 'speechToText')
+        if (typeof service?.register !== 'function') return
         unregister = service.register(asrProvider)
         asrRegistration = 'registered'
-        void refreshAsrKey()
+        scheduleAsrRefresh()
       } catch (error) {
         asrRegistration = `another provider already answers as ${ASR_PROVIDER_ID}: ${error?.message ?? error}`
       }
@@ -343,12 +384,13 @@ export function install(rt) {
       // (baseURL/apiKeyEnv may move the effective endpoint), and on the provider
       // directory changing — each can change what the key means.
       const offs = [
-        ctx.on?.('credentials/reference-updated', () => void refreshAsrKey()),
-        ctx.on?.('settings/document-updated', () => void refreshAsrKey()),
-        ctx.on?.('llm/adapters-updated', () => void refreshAsrKey()),
+        ctx.on?.('credentials/reference-updated', scheduleAsrRefresh),
+        ctx.on?.('settings/document-updated', scheduleAsrRefresh),
+        ctx.on?.('llm/adapters-updated', scheduleAsrRefresh),
       ]
       return async () => {
         asrRegistration = 'pending'
+        cancelAsrRefresh()
         for (const off of offs) off?.()
         if (unregister !== undefined) await unregister()
       }
@@ -571,15 +613,18 @@ export function install(rt) {
     const pages = Array.isArray(body.pages) ? body.pages : []
     const count = typeof body.page_count === 'number' ? body.page_count : pages.length
     if (pages.length === 0) throw refused('Document recognition returned no pages')
-    const whole = pages.map((page) => {
+    const raw = pages.map((page) => {
       const index = typeof page?.index === 'number' ? page.index : '?'
       const cut = page?.finish_reason === 'length' ? ' — possibly incomplete' : ''
       return `[page ${index}${cut}]\n${typeof page?.text === 'string' ? page.text : ''}`
     }).join('\n\n')
+    const sessionId = exec.agent?.session?.id ?? exec.agent?.id
+    const whole = rt.redactGroupVault?.(sessionId, raw) ?? raw
     const head = [`Recognized ${input.name} on api.deepseek.com: ${count} page${count === 1 ? '' : 's'}, ${pages.reduce((total, page) => total + String(page?.text ?? '').length, 0)} characters.`]
     if (pages.some(page => page?.finish_reason === 'length')) head.push('Pages marked "possibly incomplete" were cut at the service\'s per-page output limit.')
     if (whole.length <= OCR_INLINE_MAX) return `${head.join(' ')}\n\n${whole}`
-    const spilled = await spillResult(exec, whole, input.name, { isPrivateBot, privateBot: callerBot })
+    const spillName = rt.redactGroupVault?.(sessionId, input.name) ?? input.name
+    const spilled = await spillResult(exec, whole, spillName, { isPrivateBot, privateBot: callerBot })
     if (spilled?.privateTruncated === true) {
       const preview = sliceSafe(whole, OCR_INLINE_MAX)
       return `${head.join(' ')} Showing the first ${preview.length} characters; the rest was omitted because this private Bot could not save a private copy.\n\n${preview}\n\n[... ${whole.length - preview.length} more characters omitted]`
@@ -650,6 +695,10 @@ export function install(rt) {
       speech: {
         registered: asrRegistration === 'registered',
         providerId: ASR_PROVIDER_ID,
+        // Absent preference reads as enabled: dictation only ever runs after the
+        // user selects this recognizer, so nothing is silently on — and nothing
+        // an upgrade writes turns an existing selection off.
+        enabled: prefs.asr !== false,
         configured: key.configured,
         ready: asrRegistration === 'registered' && key.configured === true && asrReady === true,
         reason: speechService === false ? 'This DSH has no speech-to-text service (voice input is not mounted)'
@@ -683,6 +732,11 @@ export function install(rt) {
       if (body.voice === null) delete next.voice
       else if (TTS_VOICES.includes(body.voice)) next.voice = body.voice
       else throw invalid(`voice must be ${TTS_VOICES.join(' or ')} or null`)
+    }
+    if (Object.hasOwn(body, 'asr')) {
+      if (body.asr === null) delete next.asr
+      else if (body.asr === true || body.asr === false) next.asr = body.asr
+      else throw invalid('asr must be true, false or null')
     }
     const cleaned = normalizeServices(next)
     if (Object.keys(cleaned).length === 0) delete rt.state.prefs.deepseekServices

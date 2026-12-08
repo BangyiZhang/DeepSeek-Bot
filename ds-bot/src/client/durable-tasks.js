@@ -5,6 +5,7 @@ import { hostText, t } from './i18n.js'
 import { DurablePlan } from './durable-plan.js'
 import { DurableHistory } from './durable-history.js'
 import { TaskCard, TaskProgress } from './task-ui.js'
+import { SelectMenu } from './ui/controls.js'
 import { durableTaskSummary, durableTaskView } from './durable-task-view.js'
 
 export { durableTaskSummary } from './durable-task-view.js'
@@ -111,12 +112,12 @@ function CreateTask({ roster, onCreated, readOnly }) {
   return h('section', { className: 'bt-set-section' }, h('h3', null, t('New durable task')),
     h('form', { className: 'bt-set-card bt-durable-form', onSubmit: submit, 'aria-busy': busy || undefined },
       h('fieldset', { disabled: busy || readOnly || locked },
-        h('label', { className: 'bt-durable-field' }, t('Task owner'), h('select', { className: 'bt-select', value: botId, onChange: event => { const id = event.target.value; setBotId(id); const next = roster.byId?.[id]?.appliedModel ?? roster.byId?.[id]?.model; if (available.some(entry => entry.ref === next)) setModel(next) } },
-          (roster.bots ?? []).map(bot => h('option', { key: bot.id, value: bot.id }, bot.name)))),
+        h('label', { className: 'bt-durable-field' }, t('Task owner'), h(SelectMenu, { 'aria-label': t('Task owner'), value: botId, onChange: id => { setBotId(id); const next = roster.byId?.[id]?.appliedModel ?? roster.byId?.[id]?.model; if (available.some(entry => entry.ref === next)) setModel(next) },
+          options: (roster.bots ?? []).map(bot => ({ value: bot.id, label: bot.name })) })),
         h('div', { className: 'bt-durable-fields' },
           h('label', { className: 'bt-durable-field' }, t('Task name'), h('input', { className: 'bt-input', value: title, maxLength: 120, placeholder: t('What would you like to finish?'), onChange: event => setTitle(event.target.value) })),
-          h('label', { className: 'bt-durable-field' }, t('Model'), h('select', { className: 'bt-select', value: chosen, onChange: event => setModel(event.target.value) },
-            available.length === 0 ? h('option', { value: '' }, t('No available models')) : available.map(entry => h('option', { key: entry.ref, value: entry.ref }, `${entry.name ?? entry.id}${entry.providerName ? ` · ${entry.providerName}` : ''}`))))),
+          h('label', { className: 'bt-durable-field' }, t('Model'), h(SelectMenu, { 'aria-label': t('Model'), value: chosen, placeholder: t('No available models'), onChange: setModel,
+            options: available.map(entry => ({ value: entry.ref, label: `${entry.name ?? entry.id}${entry.providerName ? ` · ${entry.providerName}` : ''}` })) }))),
         prompts.map((prompt, index) => h('div', { key: index, className: 'bt-durable-field' },
           h('span', { className: 'bt-durable-step-head' }, h('label', { htmlFor: `${inputId}-${index}` }, t('Step {number}', { number: index + 1 })), prompts.length > 1 ? h('button', {
             type: 'button', 'aria-label': t('Remove step {number}', { number: index + 1 }), title: t('Remove step'), onClick: () => setPrompts(current => current.filter((_prompt, at) => at !== index)),
