@@ -4,7 +4,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { copyFile, mkdir, open as openFile, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { foldFolderRules } from './approval-rules.js'
 import { LEGACY_THEMES, MAX_EXCHANGES, ROOM_MODES, SECTION_COLORS, SECTION_NAME_MAX, TEXT_KEPT } from './constants.js'
 import { replaceFile } from './files.js'
 import { homeLock } from './home-lock.js'
@@ -675,6 +677,7 @@ export function install(rt) {
         delete bot.lab
         migrated = true
       }
+      if (foldFolderRules(bot, homedir())) migrated = true
     }
     // LEGACY: the Antigravity CLI provider was `local-antigravity` until the local-agents
     // engine for agy took that route. Moved once, so a later ref to that engine stays:

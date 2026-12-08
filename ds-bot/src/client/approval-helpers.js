@@ -51,5 +51,6 @@ export function alwaysAllowScopeLabel(alwaysAllow) {
       ? t('Always allow file edits in {dir}', { dir: first })
       : t('Always allow file edits in {dir} (+{count})', { dir: first, count: alwaysAllow.dirs.length - 1 })
   }
+  if (alwaysAllow.kind === 'command' && typeof alwaysAllow.command === 'string') return t('Always allow the command {command}', { command: alwaysAllow.command })
   return ''
 }

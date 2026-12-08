@@ -1,9 +1,7 @@
 // Korean (ko) localization for DS Bot client and DSH settings namespaces.
 
 export const KO = {
-  "Always allow this folder": "이 폴더 항상 허용",
   "Always allow this command": "이 명령 항상 허용",
-  "Files in {folder}": "{folder} 안의 파일",
   "The command {command}": "명령 {command}",
   "No answer: rejected automatically in {n} min": "응답이 없으면 {n}분 후 자동으로 거부됩니다",
   "No one answered the approval for {tool}, so it was rejected and {name} went on without it.": "{tool} 승인에 응답이 없어 자동으로 거부했고, {name}은(는) 그 단계를 건너뛰고 계속했습니다.",
@@ -3161,6 +3159,7 @@ export const KO = {
   "Back to parent": "상위 세션으로 돌아가기",
   "Read image": "이미지 읽기",
   "Always allow file edits in {dir}": "{dir} 폴더에서 파일 수정 항상 허용",
+  "Always allow the command {command}": "{command} 명령 항상 허용",
   "Always allow file edits in {dir} (+{count})": "{dir} 외 {count}개 폴더에서 파일 수정 항상 허용",
   "Always allow this group to edit files in {dir}": "이 그룹에서 {dir} 폴더의 파일 수정 항상 허용",
   "Always allow this group to edit files in {dir} (+{count})": "이 그룹에서 {dir} 외 {count}개 폴더의 파일 수정 항상 허용",

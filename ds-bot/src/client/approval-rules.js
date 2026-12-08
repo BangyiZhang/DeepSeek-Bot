@@ -1,6 +1,7 @@
 // "Always allow" and the approval timeout, as the user sees them
 // (docs/plans/2026-11-18-approval-rules.md): the button and countdown on a card, a strip
-// inside the card DSH draws for a Bot's own chat, and the Bot's saved rules.
+// inside the card DSH draws for a Bot's own chat, and the Bot's saved command rules.
+// Folders are always allowed through the Bot's extra folders, not here.
 import { createElement as h, Fragment, useEffect, useState } from 'react'
 import { t } from './i18n.js'
 import { freePriority } from './surface.js'
@@ -11,9 +12,8 @@ export const APPROVAL_TIMEOUTS = [0, 5, 10, 30, 60]
 const TIMEOUT_DEFAULT_MIN = 10
 export const approvalTimeoutOf = prefs => (APPROVAL_TIMEOUTS.includes(prefs?.approvalTimeout) ? prefs.approvalTimeout : TIMEOUT_DEFAULT_MIN)
 
-/** What a rule or an offer covers, in a few words; the full path or command is its title. */
+/** What a command rule covers, in a few words; the full command is its title. */
 export function scopeText(scope) {
-  if (scope?.kind === 'folder') return { label: t('Files in {folder}', { folder: scope.folder }), title: scope.folder }
   if (scope?.kind === 'command') return { label: t('The command {command}', { command: scope.command }), title: scope.command }
   return { label: '', title: '' }
 }
@@ -31,11 +31,10 @@ export function Countdown({ until }) {
   return h('div', { className: 'bt-ap-countdown' }, t('No answer: rejected automatically in {n} min', { n: minutes }))
 }
 
-export function AlwaysButton({ approval, busy, answer }) {
-  if (!approval.offer) return null
-  const { title } = scopeText(approval.offer)
-  const label = approval.offer.kind === 'folder' ? t('Always allow this folder') : t('Always allow this command')
-  return h('button', { type: 'button', className: 'bt-q-btn', disabled: busy, title, 'aria-label': label, onClick: () => answer('always') }, label)
+function AlwaysButton({ approval, busy, answer }) {
+  if (approval.alwaysAllow?.kind !== 'command') return null
+  const label = t('Always allow this command')
+  return h('button', { type: 'button', className: 'bt-q-btn', disabled: busy, title: approval.alwaysAllow.command, 'aria-label': label, onClick: () => answer('always') }, label)
 }
 
 // Inside DSH's approval card in a Bot's own chat (its `conversation.approval.detail`
@@ -44,7 +43,8 @@ export function AlwaysButton({ approval, busy, answer }) {
 export function ApprovalDetail({ sessionId, callId, useWork, actions }) {
   const approval = useWork(value => (value.approvals ?? []).find(entry => entry.callId === callId && entry.sessionId === sessionId && entry.roomId === undefined && !entry.durable))
   const [busy, setBusy] = useState(false)
-  if (!approval || (!approval.offer && !approval.expiresAt)) return null
+  const command = approval?.alwaysAllow?.kind === 'command' ? approval.alwaysAllow : undefined
+  if (!approval || (!command && !approval.expiresAt)) return null
   const answer = (choice) => {
     setBusy(true)
     void Promise.resolve(actions.answerApproval(approval.id, choice))
@@ -53,7 +53,7 @@ export function ApprovalDetail({ sessionId, callId, useWork, actions }) {
   }
   return h('div', { className: 'bt-ap-strip' },
     h('div', { className: 'bt-ap-copy' },
-      approval.offer ? h('div', { className: 'bt-ap-scope', title: scopeText(approval.offer).title }, scopeText(approval.offer).label) : null,
+      command ? h('div', { className: 'bt-ap-scope', title: scopeText(command).title }, scopeText(command).label) : null,
       h(Countdown, { until: approval.expiresAt })),
     h(AlwaysButton, { approval, busy, answer }))
 }
@@ -96,7 +96,7 @@ export function ExpiredApprovalDock({ sessionId, useRoster, useWork }) {
 
 // The Bot's rules, under its permissions in its details.
 export function ApprovalRules({ bot, actions, run }) {
-  const rules = bot.approvalRules ?? []
+  const rules = (bot.approvalRules ?? []).filter(rule => rule.kind === 'command')
   if (!rules.length && bot.learningAlways !== true) return null
   return h('div', { className: 'bt-ap-rules' },
     h('div', { className: 'bt-ap-rules-title' }, t('Always allowed')),

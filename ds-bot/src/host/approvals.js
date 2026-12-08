@@ -366,26 +366,15 @@ export function install(rt) {
     return handleRequest(request, next, owner, explicit)
   }, { prepend: true })
 
-  // The ask with real paths, or undefined when one lies in DSH's or the team's data,
-  // which no rule may open.
-  async function realAsk(ask) {
-    const paths = await Promise.all(ask.paths.map(path => rt.realBeyond(path)))
-    for (const path of paths) if (await rt.inData(path)) return undefined
-    return { kind: 'paths', paths }
-  }
-
-  // A Bot's "Always allow" rules answer before any card shows. Privacy gates and
+  // A Bot's "Always allow" command rules answer before any card shows. Privacy gates and
   // approvals a tool asks for through requestActionApproval are never covered by one.
-  // Without a rule to check against the disk, the card opens at once, as before.
+  // Folders are always allowed through the Bot's extra folders instead (extra-folders.js).
   function handleRequest(request, next, owner, explicit) {
     if (owner?.botId === undefined || request.signal?.aborted || explicit || request.privacy === true) return openRequest(request, next, owner, explicit)
-    const ask = askOf(String(request.toolName ?? ''), rt.callArgs?.(owner.sessionId, request.callId) ?? {}, rt.sessionFolder?.(request.agent?.session))
-    const offer = offerOf(ask)
+    const ask = askOf(String(request.toolName ?? ''), rt.callArgs?.(owner.sessionId, request.callId) ?? {})
     const rules = rt.botOf?.(owner.botId)?.approvalRules ?? []
-    const open = () => openRequest(request, next, owner, explicit, offer)
-    if (ask === undefined || rules.length === 0) return open()
-    if (ask.kind === 'command') return rules.some(rule => ruleCovers(rule, ask)) ? 'allowed-once' : open()
-    return realAsk(ask).catch(() => undefined).then(real => (real !== undefined && rules.some(rule => ruleCovers(rule, real)) ? 'allowed-once' : open()))
+    if (rules.some(rule => ruleCovers(rule, ask))) return 'allowed-once'
+    return openRequest(request, next, owner, explicit, offerOf(ask))
   }
 
   function openRequest(request, next, owner, explicit, offer) {
@@ -422,7 +411,12 @@ export function install(rt) {
       ...(privacy ? { privacy: true } : {}),
       detail: vaultShell ? {} : sanitize(rt.callDetail?.(owner.sessionId, request.callId, owner.ownerSessionId)) ?? {}, at: Date.now(),
       ...(typeof request.callId === 'string' ? { callId: request.callId } : {}),
-      ...(offer && !privacy && !vaultShell && (offer.kind !== 'command' || sanitize(offer.command) === offer.command) ? { offer } : {}),
+    }
+    // A shell command's "Always allow" keeps an exact-command rule on the Bot, through the
+    // same two-phase answer as a folder grant below.
+    if (offer && owner.botId !== undefined && !privacy && !vaultShell && sanitize(offer.command) === offer.command) {
+      entry.alwaysAllow = offer
+      entry.prepareAlways = () => prepareCommandRule(owner.botId, offer)
     }
     const minutes = timeoutMinutes(rt.state?.prefs)
     if (minutes > 0) entry.expiresAt = entry.at + minutes * 60_000
@@ -534,8 +528,9 @@ export function install(rt) {
       // "Always allow" is offered only for direct (non-subagent) Bot/group file-tool sandbox
       // escalations (`extraDirs`), where DS Bot has a visible, revocable folder-grant store and
       // matching auto-allow escalation handler. Browser write prompts stay one-time (preauthorization
-      // lives in Browser settings); shell commands, privacy gates, private Bots, local agents,
-      // classic sessions, and subagent child sessions stay strictly one-time.
+      // lives in Browser settings); privacy gates, private Bots, local agents, classic sessions,
+      // and subagent child sessions stay strictly one-time. A shell command offers the Bot's
+      // exact-command rule instead (handleRequest).
       if (owner.botId !== undefined
         && owner.sessionId === owner.ownerSessionId
         && !privacy
@@ -682,11 +677,8 @@ export function install(rt) {
     const entry = pending.get(key)
     if (entry?.answer) {
       if (choice === 'always') {
-        // Upstream's folder grant answers a file escalation that offers one; any other
-        // request is covered by the Bot's own "Always allow" rule (approval-rules.js).
         if (!entry.alwaysAllow || typeof entry.prepareAlways !== 'function') {
-          if (entry.offer === undefined || entry.answering) throw Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
-          return allowAlways(key)
+          throw Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
         }
         if (entry.answering) throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
         // Two-phase validate -> settle -> commit: reserve the approval and cancel automatic
@@ -775,24 +767,16 @@ export function install(rt) {
     }
     throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
   }
-  // "Always allow" a rule of the fork's own: the Bot keeps a rule for what this request
-  // asks, and this one is allowed. A folder is saved as its real path and may neither lie
-  // in nor hold DSH's or the team's data.
-  async function allowAlways(id) {
-    const entry = pending.get(String(id ?? ''))
-    if (entry?.answer === undefined || entry.answering) throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
-    const bot = rt.botOf(entry.botId)
-    let offer = entry.offer
-    if (offer?.kind === 'folder') {
-      const folder = await rt.realBeyond(offer.folder)
-      offer = await rt.guarded(folder) ? undefined : { kind: 'folder', folder }
+  async function prepareCommandRule(botId, offer) {
+    const bot = rt.botOf(botId)
+    if (bot === undefined) throw Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
+    return {
+      verifySync: () => rt.botOf(botId) === bot,
+      commit: async () => {
+        bot.approvalRules = addRule(bot.approvalRules, offer)
+        await rt.save()
+      },
     }
-    if (offer === undefined || bot === undefined) throw Object.assign(new Error('Always allow is not available for this request'), { code: 'bot/refused' })
-    if (!pending.has(entry.id) || entry.answering) throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
-    entry.cancelReview?.()
-    bot.approvalRules = addRule(bot.approvalRules, offer)
-    entry.answer('allowed-once')
-    await rt.save()
   }
 
   // The user takes a rule back; the next request it covered asks again.
@@ -841,5 +825,5 @@ export function install(rt) {
       return false
     }
   }
-  Object.assign(rt, { approvalsView, expiredApprovalsView, allowAlways, removeApprovalRule, approvalById, approvalReviewsView, waitsForApproval, hasPendingApproval, answerApproval, cancelApprovals, cancelApprovalReviews, onApproval, requestActionApproval, isPrivacyApproval })
+  Object.assign(rt, { approvalsView, expiredApprovalsView, removeApprovalRule, approvalById, approvalReviewsView, waitsForApproval, hasPendingApproval, answerApproval, cancelApprovals, cancelApprovalReviews, onApproval, requestActionApproval, isPrivacyApproval })
 }

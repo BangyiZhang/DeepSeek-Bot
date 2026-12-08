@@ -1,9 +1,7 @@
 // German (de) localization for DS Bot client and DSH settings namespaces.
 
 export const DE = {
-  "Always allow this folder": "Diesen Ordner immer erlauben",
   "Always allow this command": "Diesen Befehl immer erlauben",
-  "Files in {folder}": "Dateien in {folder}",
   "The command {command}": "Der Befehl {command}",
   "No answer: rejected automatically in {n} min": "Ohne Antwort: automatisch abgelehnt in {n} Min.",
   "No one answered the approval for {tool}, so it was rejected and {name} went on without it.": "Niemand hat die Freigabe für {tool} beantwortet, daher wurde sie abgelehnt und {name} hat ohne diesen Schritt weitergemacht.",
@@ -3161,6 +3159,7 @@ export const DE = {
   "Back to parent": "Zurück zur Hauptsitzung",
   "Read image": "Bild lesen",
   "Always allow file edits in {dir}": "Dateiänderungen in {dir} immer erlauben",
+  "Always allow the command {command}": "Den Befehl {command} immer erlauben",
   "Always allow file edits in {dir} (+{count})": "Dateiänderungen in {dir} (+{count}) immer erlauben",
   "Always allow this group to edit files in {dir}": "Dieser Gruppe Dateiänderungen in {dir} immer erlauben",
   "Always allow this group to edit files in {dir} (+{count})": "Dieser Gruppe Dateiänderungen in {dir} (+{count}) immer erlauben",

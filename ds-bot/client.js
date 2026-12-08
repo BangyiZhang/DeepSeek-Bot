@@ -2884,6 +2884,7 @@ var init_zh = __esm({
       "Back to parent": "返回主会话",
       "Read image": "读取图片",
       "Always allow file edits in {dir}": "总是允许在 {dir} 中修改文件",
+      "Always allow the command {command}": "总是允许命令 {command}",
       "Always allow file edits in {dir} (+{count})": "总是允许在 {dir} 及另外 {count} 个文件夹中修改文件",
       "Always allow this group to edit files in {dir}": "总是允许此群组在 {dir} 中修改文件",
       "Always allow this group to edit files in {dir} (+{count})": "总是允许此群组在 {dir} 及另外 {count} 个文件夹中修改文件",
@@ -3286,9 +3287,7 @@ var init_zh = __esm({
       "Skill updates this Bot proposes": "这个 Bot 提出的技能更新",
       "Main Bot reviews skill updates": "由 Main Bot 审批技能更新",
       "A Main Bot approves or declines the skills other Bots propose, and the card shows its reason. AGENTS.md changes still wait for you.": "由一个 Main Bot 批准或拒绝其他 Bot 提出的技能，卡片上会显示它的理由。AGENTS.md 的修改仍然等你批准。",
-      "Always allow this folder": "总是允许这个文件夹",
       "Always allow this command": "总是允许这条命令",
-      "Files in {folder}": "{folder} 里的文件",
       "The command {command}": "命令 {command}",
       "No answer: rejected automatically in {n} min": "没人回答的话，{n} 分钟后自动拒绝",
       "No one answered the approval for {tool}, so it was rejected and {name} went on without it.": "{tool} 的审批没人回答，已自动拒绝，{name} 跳过这一步继续了。",
@@ -3957,9 +3956,7 @@ var JA, HOST_ERRORS_JA, DSH_JA;
 var init_ja = __esm({
   "src/client/locales/ja.js"() {
     JA = {
-      "Always allow this folder": "このフォルダーを常に許可",
       "Always allow this command": "このコマンドを常に許可",
-      "Files in {folder}": "{folder} 内のファイル",
       "The command {command}": "コマンド {command}",
       "No answer: rejected automatically in {n} min": "応答がなければ {n} 分後に自動で拒否します",
       "No one answered the approval for {tool}, so it was rejected and {name} went on without it.": "{tool} の承認に応答がなかったため自動で拒否し、{name} はその手順を飛ばして続けました。",
@@ -7082,6 +7079,7 @@ var init_ja = __esm({
       "Back to parent": "親セッションへ戻る",
       "Read image": "画像を読み込む",
       "Always allow file edits in {dir}": "{dir} 内のファイル編集を常に許可",
+      "Always allow the command {command}": "コマンド {command} を常に許可",
       "Always allow file edits in {dir} (+{count})": "{dir} ほか {count} 個のフォルダでのファイル編集を常に許可",
       "Always allow this group to edit files in {dir}": "このグループによる {dir} 内のファイル編集を常に許可",
       "Always allow this group to edit files in {dir} (+{count})": "このグループによる {dir} ほか {count} 個のフォルダでのファイル編集を常に許可",
@@ -8323,9 +8321,7 @@ var KO, HOST_ERRORS_KO, DSH_KO;
 var init_ko = __esm({
   "src/client/locales/ko.js"() {
     KO = {
-      "Always allow this folder": "이 폴더 항상 허용",
       "Always allow this command": "이 명령 항상 허용",
-      "Files in {folder}": "{folder} 안의 파일",
       "The command {command}": "명령 {command}",
       "No answer: rejected automatically in {n} min": "응답이 없으면 {n}분 후 자동으로 거부됩니다",
       "No one answered the approval for {tool}, so it was rejected and {name} went on without it.": "{tool} 승인에 응답이 없어 자동으로 거부했고, {name}은(는) 그 단계를 건너뛰고 계속했습니다.",
@@ -11492,6 +11488,7 @@ var init_ko = __esm({
       "Back to parent": "상위 세션으로 돌아가기",
       "Read image": "이미지 읽기",
       "Always allow file edits in {dir}": "{dir} 폴더에서 파일 수정 항상 허용",
+      "Always allow the command {command}": "{command} 명령 항상 허용",
       "Always allow file edits in {dir} (+{count})": "{dir} 외 {count}개 폴더에서 파일 수정 항상 허용",
       "Always allow this group to edit files in {dir}": "이 그룹에서 {dir} 폴더의 파일 수정 항상 허용",
       "Always allow this group to edit files in {dir} (+{count})": "이 그룹에서 {dir} 외 {count}개 폴더의 파일 수정 항상 허용",
@@ -12734,9 +12731,7 @@ var ES, HOST_ERRORS_ES, DSH_ES;
 var init_es = __esm({
   "src/client/locales/es.js"() {
     ES = {
-      "Always allow this folder": "Permitir siempre esta carpeta",
       "Always allow this command": "Permitir siempre este comando",
-      "Files in {folder}": "Archivos en {folder}",
       "The command {command}": "El comando {command}",
       "No answer: rejected automatically in {n} min": "Sin respuesta: se rechazará automáticamente en {n} min",
       "No one answered the approval for {tool}, so it was rejected and {name} went on without it.": "Nadie respondió a la aprobación de {tool}, así que se rechazó y {name} siguió sin ese paso.",
@@ -15903,6 +15898,7 @@ var init_es = __esm({
       "Back to parent": "Volver a la sesión principal",
       "Read image": "Leer imagen",
       "Always allow file edits in {dir}": "Permitir siempre editar archivos en {dir}",
+      "Always allow the command {command}": "Permitir siempre el comando {command}",
       "Always allow file edits in {dir} (+{count})": "Permitir siempre editar archivos en {dir} (+{count})",
       "Always allow this group to edit files in {dir}": "Permitir siempre a este grupo editar archivos en {dir}",
       "Always allow this group to edit files in {dir} (+{count})": "Permitir siempre a este grupo editar archivos en {dir} (+{count})",
@@ -17145,9 +17141,7 @@ var FR, HOST_ERRORS_FR, DSH_FR;
 var init_fr = __esm({
   "src/client/locales/fr.js"() {
     FR = {
-      "Always allow this folder": "Toujours autoriser ce dossier",
       "Always allow this command": "Toujours autoriser cette commande",
-      "Files in {folder}": "Fichiers dans {folder}",
       "The command {command}": "La commande {command}",
       "No answer: rejected automatically in {n} min": "Sans réponse : refus automatique dans {n} min",
       "No one answered the approval for {tool}, so it was rejected and {name} went on without it.": "Personne n’a répondu à l’approbation de {tool} : elle a été refusée et {name} a continué sans cette étape.",
@@ -20270,6 +20264,7 @@ var init_fr = __esm({
       "Back to parent": "Retour à la session parente",
       "Read image": "Lire l’image",
       "Always allow file edits in {dir}": "Toujours autoriser la modification de fichiers dans {dir}",
+      "Always allow the command {command}": "Toujours autoriser la commande {command}",
       "Always allow file edits in {dir} (+{count})": "Toujours autoriser la modification de fichiers dans {dir} (+{count})",
       "Always allow this group to edit files in {dir}": "Toujours autoriser ce groupe à modifier les fichiers dans {dir}",
       "Always allow this group to edit files in {dir} (+{count})": "Toujours autoriser ce groupe à modifier les fichiers dans {dir} (+{count})",
@@ -21511,9 +21506,7 @@ var DE, HOST_ERRORS_DE, DSH_DE;
 var init_de = __esm({
   "src/client/locales/de.js"() {
     DE = {
-      "Always allow this folder": "Diesen Ordner immer erlauben",
       "Always allow this command": "Diesen Befehl immer erlauben",
-      "Files in {folder}": "Dateien in {folder}",
       "The command {command}": "Der Befehl {command}",
       "No answer: rejected automatically in {n} min": "Ohne Antwort: automatisch abgelehnt in {n} Min.",
       "No one answered the approval for {tool}, so it was rejected and {name} went on without it.": "Niemand hat die Freigabe für {tool} beantwortet, daher wurde sie abgelehnt und {name} hat ohne diesen Schritt weitergemacht.",
@@ -24680,6 +24673,7 @@ var init_de = __esm({
       "Back to parent": "Zurück zur Hauptsitzung",
       "Read image": "Bild lesen",
       "Always allow file edits in {dir}": "Dateiänderungen in {dir} immer erlauben",
+      "Always allow the command {command}": "Den Befehl {command} immer erlauben",
       "Always allow file edits in {dir} (+{count})": "Dateiänderungen in {dir} (+{count}) immer erlauben",
       "Always allow this group to edit files in {dir}": "Dieser Gruppe Dateiänderungen in {dir} immer erlauben",
       "Always allow this group to edit files in {dir} (+{count})": "Dieser Gruppe Dateiänderungen in {dir} (+{count}) immer erlauben",
@@ -62927,7 +62921,6 @@ var APPROVAL_TIMEOUTS = [0, 5, 10, 30, 60];
 var TIMEOUT_DEFAULT_MIN = 10;
 var approvalTimeoutOf = (prefs) => APPROVAL_TIMEOUTS.includes(prefs?.approvalTimeout) ? prefs.approvalTimeout : TIMEOUT_DEFAULT_MIN;
 function scopeText(scope) {
-  if (scope?.kind === "folder") return { label: t("Files in {folder}", { folder: scope.folder }), title: scope.folder };
   if (scope?.kind === "command") return { label: t("The command {command}", { command: scope.command }), title: scope.command };
   return { label: "", title: "" };
 }
@@ -62943,15 +62936,15 @@ function Countdown({ until }) {
   return (0, import_react63.createElement)("div", { className: "bt-ap-countdown" }, t("No answer: rejected automatically in {n} min", { n: minutes }));
 }
 function AlwaysButton({ approval, busy, answer }) {
-  if (!approval.offer) return null;
-  const { title } = scopeText(approval.offer);
-  const label = approval.offer.kind === "folder" ? t("Always allow this folder") : t("Always allow this command");
-  return (0, import_react63.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy, title, "aria-label": label, onClick: () => answer("always") }, label);
+  if (approval.alwaysAllow?.kind !== "command") return null;
+  const label = t("Always allow this command");
+  return (0, import_react63.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy, title: approval.alwaysAllow.command, "aria-label": label, onClick: () => answer("always") }, label);
 }
 function ApprovalDetail({ sessionId, callId, useWork, actions }) {
   const approval = useWork((value) => (value.approvals ?? []).find((entry) => entry.callId === callId && entry.sessionId === sessionId && entry.roomId === void 0 && !entry.durable));
   const [busy, setBusy] = (0, import_react63.useState)(false);
-  if (!approval || !approval.offer && !approval.expiresAt) return null;
+  const command = approval?.alwaysAllow?.kind === "command" ? approval.alwaysAllow : void 0;
+  if (!approval || !command && !approval.expiresAt) return null;
   const answer = (choice) => {
     setBusy(true);
     void Promise.resolve(actions.answerApproval(approval.id, choice)).catch((error) => actions.reportError(error, "approval")).finally(() => setBusy(false));
@@ -62962,7 +62955,7 @@ function ApprovalDetail({ sessionId, callId, useWork, actions }) {
     (0, import_react63.createElement)(
       "div",
       { className: "bt-ap-copy" },
-      approval.offer ? (0, import_react63.createElement)("div", { className: "bt-ap-scope", title: scopeText(approval.offer).title }, scopeText(approval.offer).label) : null,
+      command ? (0, import_react63.createElement)("div", { className: "bt-ap-scope", title: scopeText(command).title }, scopeText(command).label) : null,
       (0, import_react63.createElement)(Countdown, { until: approval.expiresAt })
     ),
     (0, import_react63.createElement)(AlwaysButton, { approval, busy, answer })
@@ -63012,7 +63005,7 @@ function ExpiredApprovalDock({ sessionId, useRoster, useWork }) {
   );
 }
 function ApprovalRules({ bot, actions, run: run2 }) {
-  const rules = bot.approvalRules ?? [];
+  const rules = (bot.approvalRules ?? []).filter((rule) => rule.kind === "command");
   if (!rules.length && bot.learningAlways !== true) return null;
   return (0, import_react63.createElement)(
     "div",
@@ -83248,6 +83241,7 @@ function alwaysAllowScopeLabel(alwaysAllow) {
     }
     return alwaysAllow.dirs.length === 1 ? t("Always allow file edits in {dir}", { dir: first }) : t("Always allow file edits in {dir} (+{count})", { dir: first, count: alwaysAllow.dirs.length - 1 });
   }
+  if (alwaysAllow.kind === "command" && typeof alwaysAllow.command === "string") return t("Always allow the command {command}", { command: alwaysAllow.command });
   return "";
 }
 
@@ -83553,7 +83547,7 @@ function ApprovalCard({ approval, bot, actions, showBot = false, readOnly = fals
   const canAlways = Boolean(approval.alwaysAllow) && !readOnly;
   const answer = (choice) => {
     if (busy || readOnly) return;
-    if (choice === "always" && !canAlways && !approval.offer) return;
+    if (choice === "always" && !canAlways) return;
     setBusy(true);
     void Promise.resolve(actions.answerApproval(approval.id, choice)).catch((error) => actions.reportError(error, "approval")).finally(() => setBusy(false));
   };
@@ -83578,7 +83572,7 @@ function ApprovalCard({ approval, bot, actions, showBot = false, readOnly = fals
       { className: "bt-mw-actions" },
       (0, import_react103.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy || readOnly, onClick: () => answer("reject") }, t("Reject")),
       (0, import_react103.createElement)("button", { type: "button", className: "bt-q-submit", disabled: busy || readOnly, onClick: () => answer("allow") }, t("Allow once")),
-      canAlways ? (0, import_react103.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy || readOnly, onClick: () => answer("always") }, t("Always allow")) : (0, import_react103.createElement)(AlwaysButton, { approval, busy: busy || readOnly, answer })
+      canAlways ? (0, import_react103.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy || readOnly, onClick: () => answer("always") }, t("Always allow")) : null
     ) : (0, import_react103.createElement)(
       "div",
       { className: "bt-mw-actions" },

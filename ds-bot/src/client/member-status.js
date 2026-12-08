@@ -3,7 +3,7 @@ import { BotMark, colorOf, toolState } from './mark.js'
 import { inkText } from './inks.js'
 import { ChevronDownIcon } from './icons.js'
 import { Elapsed, Shimmer, workPhrase } from './cells.js'
-import { AlwaysButton, Countdown } from './approval-rules.js'
+import { Countdown } from './approval-rules.js'
 import { SPRING_SHAPE, SPRING_TAP, spring, useLinger } from './motion.js'
 import { alwaysAllowScopeLabel, cleanApprovalReason } from './approval-helpers.js'
 import { t } from './i18n.js'
@@ -173,8 +173,7 @@ export function ApprovalCard({ approval, bot, actions, showBot = false, readOnly
   const canAlways = Boolean(approval.alwaysAllow) && !readOnly
   const answer = (choice) => {
     if (busy || readOnly) return
-    // The host offers "Always allow" either as its folder grant or as a fork approval rule (`offer`).
-    if (choice === 'always' && !canAlways && !approval.offer) return
+    if (choice === 'always' && !canAlways) return
     setBusy(true)
     void Promise.resolve(actions.answerApproval(approval.id, choice))
       .catch(error => actions.reportError(error, 'approval'))
@@ -200,7 +199,7 @@ export function ApprovalCard({ approval, bot, actions, showBot = false, readOnly
         h('button', { type: 'button', className: 'bt-q-submit', disabled: busy || readOnly, onClick: () => answer('allow') }, t('Allow once')),
         canAlways
           ? h('button', { type: 'button', className: 'bt-q-btn', disabled: busy || readOnly, onClick: () => answer('always') }, t('Always allow'))
-          : h(AlwaysButton, { approval, busy: busy || readOnly, answer }))
+          : null)
       : h('div', { className: 'bt-mw-actions' },
         h('button', { type: 'button', className: 'bt-q-btn', onClick: () => actions.openSession(bot.id) }, t("Open {name}'s chat", { name: bot.name }))))
 }

@@ -1,9 +1,7 @@
 // Japanese (ja) localization for DS Bot client and DSH settings namespaces.
 
 export const JA = {
-  "Always allow this folder": "このフォルダーを常に許可",
   "Always allow this command": "このコマンドを常に許可",
-  "Files in {folder}": "{folder} 内のファイル",
   "The command {command}": "コマンド {command}",
   "No answer: rejected automatically in {n} min": "応答がなければ {n} 分後に自動で拒否します",
   "No one answered the approval for {tool}, so it was rejected and {name} went on without it.": "{tool} の承認に応答がなかったため自動で拒否し、{name} はその手順を飛ばして続けました。",
@@ -3127,6 +3125,7 @@ export const JA = {
   "Back to parent": "親セッションへ戻る",
   "Read image": "画像を読み込む",
   "Always allow file edits in {dir}": "{dir} 内のファイル編集を常に許可",
+  "Always allow the command {command}": "コマンド {command} を常に許可",
   "Always allow file edits in {dir} (+{count})": "{dir} ほか {count} 個のフォルダでのファイル編集を常に許可",
   "Always allow this group to edit files in {dir}": "このグループによる {dir} 内のファイル編集を常に許可",
   "Always allow this group to edit files in {dir} (+{count})": "このグループによる {dir} ほか {count} 個のフォルダでのファイル編集を常に許可",
